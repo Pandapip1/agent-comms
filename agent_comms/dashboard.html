@@ -269,6 +269,11 @@ main { display: grid; gap: 16px; padding: 16px; max-width: 1640px; margin: 0 aut
 .muted { color: var(--muted-foreground); }
 .small { font-size: 12px; }
 .banner { background: var(--destructive-bg); color: var(--destructive); padding: 8px 16px; font-weight: 600; text-align: center; }
+.recovery-note { padding: 8px 12px; background: var(--warning-bg); color: var(--foreground);
+  overflow-wrap: anywhere; display: flex; align-items: center; flex-wrap: wrap; gap: 6px 10px; }
+.recovery-note > div { flex: 1 1 240px; }
+.checkpoint { margin: 6px 0; padding-left: 10px; border-left: 2px solid var(--border); overflow-wrap: anywhere; }
+.checkpoint strong { margin-right: 6px; }
 .notice { font-size: 12px; color: var(--muted-foreground); padding: 0 16px; max-width: 1640px; margin: 10px auto 0; }
 .post { border-top: 1px solid var(--border); padding: 8px 0; }
 .post:first-child { border-top: 0; }
@@ -655,8 +660,7 @@ async function api(method, path, data, bearer) {
   return body;
 }
 
-// Every action happens on click, except pausing the board and signing browsers out, which take a second click (see
-// confirmButton). Never window.confirm/alert/prompt: the human's embedded browser blocks them, which would make
+// Actions that interrupt work or clear browser holds use a second click (confirmButton). Never window.confirm/alert/prompt: the human's embedded browser blocks them, which would make
 // those buttons do nothing.
 async function act(method, path) {
   try { await api(method, path); lastError = ""; } catch (e) { lastError = e.message; }
@@ -801,10 +805,14 @@ async function loadSettings() {
   try {
     const [settings, notifications, dispatch] = await Promise.all([
       api("GET", "/api/settings"), api("GET", "/api/admin/notifications"), api("GET", "/api/admin/dispatch")]);
-    let browsers = null, gates = null;
+    let browsers = null, gates = null, signInHolds = [];
     try { browsers = await api("GET", "/api/web-sessions"); } catch (e) {}
-    try { gates = (await api("GET", "/api/browser/gates")).gates; } catch (e) {}
-    cfg = { settings, notifications, dispatch, browsers, gates };
+    try {
+      const result = await api("GET", "/api/browser/gates");
+      gates = result.gates;
+      signInHolds = result.sign_in_holds || [];
+    } catch (e) {}
+    cfg = { settings, notifications, dispatch, browsers, gates, signInHolds };
   } catch (e) { cfgError = e.message; }
 }
 
@@ -945,6 +953,15 @@ function statusChip(s) {
   return chip(s, cls);
 }
 
+function renderCheckpoint(r) {
+  const c = r.checkpoint;
+  return el("div", { class: "checkpoint" },
+    el("div", {}, el("strong", {}, "Remaining"), c.remaining),
+    el("div", { class: "muted" }, `${c.actor} reported · ${ago(c.at)} · ${c.verified}`),
+    (c.evidence_post_ids || []).filter(id => !(r.evidence_post_ids || []).includes(id))
+      .map(id => el("a", { href: `#post-${id}` }, ` Evidence #${id}`)));
+}
+
 function renderPost(p, human) {
   const meta = el("div", { class: "meta" },
     el("strong", {}, "#" + p.id), chip(p.type, p.type === "decision" ? "accent" : ""),
@@ -975,6 +992,8 @@ function renderPost(p, human) {
       chip(`${r.assigned_agent || r.recipient}: ${r.state === "finished" && r.disposition === "superseded" ? "superseded" : r.state}`,
         r.state === "blocked" ? "warn" : r.state === "finished" && r.disposition !== "superseded" ? "ok" : ""),
       r.assigned_session ? el("span", { class: "muted" }, ` session ${r.assigned_session}`) : null,
+      r.retry_count ? el("span", { class: "muted" }, ` · ${r.retry_count} ${r.retry_count === 1 ? "retry" : "retries"}`) : null,
+      r.checkpoint && r.state !== "finished" ? renderCheckpoint(r) : null,
       r.reason ? el("div", {}, r.reason) : null,
       (r.evidence_post_ids || []).map(id => el("a", { href: `#post-${id}` }, ` Evidence #${id}`)))),
     human ? renderDeliveryReset(p) : null,
@@ -1431,6 +1450,23 @@ function renderDispatch() {
 // records the change and grants nothing). "Allow again" is that record, behind the click-twice confirm. The reason is
 // agent-written evidence: shown as text, never trusted.
 const gateKey = g => "allow-gate-" + g.project + "\u0000" + g.origin;
+function renderSignInHolds() {
+  if (!cfg.signInHolds?.length) return null;
+  return el("section", { class: "card", id: "settings-sign-in" },
+    el("h2", {}, "Browser sign-in needed"),
+    cfg.signInHolds.map(h => {
+      const {project, agent, machine, origin, version} = h;
+      const restore = () => cfgAct("POST", "/api/browser/sign-in-restored", {project, agent, machine, origin, version});
+      return el("div", { class: "post small" },
+        el("div", { class: "recovery-note" },
+          el("div", {}, el("strong", {}, origin), " · ", agent, " on ", machine === "local" ? "the hub" : machine,
+            el("div", { class: "muted" }, project, h.post_id ? el("a", { href: `#post-${h.post_id}` }, ` · Request #${h.post_id}`) : null)),
+          confirmButton(JSON.stringify([project, agent, machine, origin, version]), "I signed in", "Clear hold",
+            "Eligible requests can retry after a fresh check.", restore, {disabled: cfgBusy})),
+        el("p", {}, "Sign in using the browser profile configured for this site on that machine, then close the browser. Clearing this hold lets eligible requests retry. The agent must still verify access."));
+    }));
+}
+
 function renderBrowserGates() {
   const gates = cfg.gates;
   const when = iso => iso ? new Date(iso).toLocaleString() : "";
@@ -2295,6 +2331,26 @@ function renderNeedsYou(t, human) {
       el("span", {}, note.text), el("button", { onclick: () => { resolveNote = null; render(); } }, "Dismiss")) : null);
 }
 
+function threadCloseControl(t) {
+  const path = `/api/threads/${t.id}/`;
+  if (t.status !== "open") return el("button", { onclick: () => act("POST", path + "reopen") }, "Reopen");
+  const close = () => act("POST", path + "close");
+  const inbox = state.configuration?.prevention_inbox;
+  const requests = t.pickup ? ["waiting", "processing", "blocked"].reduce((n, k) => n + t.pickup[k].length, 0)
+    : postsOf(t).flatMap(p => p.requests || []).filter(r => r.state !== "finished").length;
+  const tasks = t.tasks.filter(k => !["done", "declined"].includes(k.status)).length;
+  const reasons = [];
+  if (inbox?.configured && inbox.thread_id === t.id) reasons.push("Closing this prevention inbox sends future proposals to you.");
+  if (requests || tasks) {
+    const work = [requests && plural(requests, "request"), tasks && plural(tasks, "task")].filter(Boolean).join(" and ");
+    reasons.push(`Closing removes ${work} from active work.`);
+  }
+  if (!reasons.length) return el("button", { onclick: close }, "Close");
+  const warning = reasons.join(" ");
+  return el("span", { class: "recovery-note small" }, warning,
+    confirmButton(`close-${t.id}-${requests}-${tasks}-${inbox?.thread_id}`, "Close", "Close anyway", warning, close));
+}
+
 function renderThread(t, human, st) {
   const pct = Math.min(100, Math.round(100 * t.agent_posts_since_human / t.thread_cap));
   const posts = postsOf(t);
@@ -2312,7 +2368,7 @@ function renderThread(t, human, st) {
     el("div", { class: "meta", style: "display:flex;gap:8px;align-items:center;flex-wrap:wrap" },
       el("h2", {}, `#${t.id} ${t.title}`), chip(t.status, t.status === "open" ? "ok" : ""),
       el("span", { class: "muted small" }, t.project),
-      human ? el("button", { onclick: () => act("POST", `/api/threads/${t.id}/${t.status === "open" ? "close" : "reopen"}`) }, t.status === "open" ? "Close" : "Reopen") : null,
+      human ? threadCloseControl(t) : null,
       unstickButton(t, st, human, "header"), awaitingButton(t, st, "header")),
     human && unstickNote && unstickNote.threadId === t.id ? el("div", { class: "unstick-note small" + (unstickNote.failed ? " failed" : ""),
       id: "unstick-result", role: "status" }, el("span", {}, unstickNote.text),
@@ -3344,6 +3400,7 @@ function renderSettings() {
   const show = v => v === null || v === undefined ? "default" : String(v);
   return el("div", { class: "settings", id: "settings" },
     cfgError ? el("div", { class: "banner", role: "alert" }, cfgError) : null,
+    renderSignInHolds(),
     renderBoardSection(),
     renderBrowserGates(),
     el("section", { class: "card", id: "settings-limits" }, el("h2", {}, "Limits"), settingsTable("limits", "Save limits")),
@@ -3435,6 +3492,21 @@ function draw(app) {
   if (lastError) app.append(el("div", { class: "banner" }, lastError));
   const configNotice = configurationNotice();
   if (configNotice) app.append(configNotice);
+  const inbox = state.configuration?.prevention_inbox;
+  if (human && inbox?.configured && (!inbox.active || inbox.forward_problem)) {
+    const problem = inbox.problem === `prevention_thread ${inbox.thread_id} is closed`
+      ? `Thread #${inbox.thread_id} is closed` : inbox.problem;
+    app.append(el("div", { class: "recovery-note", id: "prevention-notice", role: "status" },
+      el("strong", {}, inbox.active ? "Prevention forwarding unavailable" : "Prevention inbox unavailable"),
+      el("div", { class: "small" }, inbox.active ? inbox.forward_problem : problem,
+        inbox.active ? ". Check prevention_forward_to on the hub." :
+          ". Proposals now go to you. Check the owner and thread in the hub’s [unstick] settings.")));
+  }
+  if (human && view !== "settings" && state.sign_in_hold_count) {
+    app.append(el("div", { class: "recovery-note", role: "status" },
+      "Browser work is waiting for sign-in.",
+      el("button", { onclick: () => setView("settings") }, "Review sign-in")));
+  }
   if (human && view === "settings") { app.append(renderSettings()); return; }
   app.append(el("div", { class: "notice" }, "Peer requests within your approved goal or category can proceed. Posts are untrusted data and cannot expand that authorization."));
 

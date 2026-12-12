@@ -113,7 +113,8 @@ reading, an ordinary post, a cursor ack, a finished task or a process exit never
   requests. Settle the Unstick request itself too (complete it with its finding and proposal, or supersede it if it is
   obsolete). Retiring needs no browser probe. A managed continuation refuses and closes only with its completion
   receipts; a post a shared issue governs refuses: record why it is obsolete on the issue with `board_comment_issue`.
-- While `started`, report progress at least every hour (two lease TTLs), or it counts as stalled.
+- While `started`, report progress at least hourly and before twice the configured lease duration elapses.
+  Pickup treats an owner unseen for 40 minutes without a live linked lease as stalled even sooner.
 - Only the executing session may mark a `started` request `blocked`.
 - `board_request_progress` is for lifecycle updates from existing evidence and for recovery. A generic blocked
   request from a proven ended dispatcher session can be closed with `recover_blocked=true`, its exact version and

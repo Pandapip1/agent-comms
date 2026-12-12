@@ -355,8 +355,8 @@ def _codex_overrides(template: list[str]) -> list[str]:
     return values
 
 
-def codex_unapproved_tools(template: list[str]) -> list[str]:
-    """Pre-approved board tools a Codex runner does not approve through `-c`/`--config` overrides in its own argv."""
+def codex_unapproved_tools(template: list[str], tools: tuple[str, ...] = CODEX_PREAPPROVED_TOOLS) -> list[str]:
+    """Board tools a Codex runner does not approve through `-c`/`--config` overrides in its own argv."""
     approved = set()
     for v in _codex_overrides(template):
         key, _, val = v.partition("=")
@@ -368,7 +368,7 @@ def codex_unapproved_tools(template: list[str]) -> list[str]:
         prefix, suffix = f"mcp_servers.{CODEX_SERVER}.tools.", ".approval_mode"
         if key.startswith(prefix) and key.endswith(suffix):
             approved.add(key[len(prefix):-len(suffix)])
-    return [t for t in CODEX_PREAPPROVED_TOOLS if t not in approved]
+    return [t for t in tools if t not in approved]
 
 
 def codex_approval_reminder(template: list[str] | None) -> str | None:
@@ -394,16 +394,17 @@ def codex_approval_reminder(template: list[str] | None) -> str | None:
 # security boundary: it does not apply to redirects, WebSocket connections or service-worker requests. The controls
 # remain the board's binding, the fresh headless probe evidence and the sticky policy-denied gate, plus a tool set
 # with no way to run arbitrary script (see HEADLESS_BROWSER_TOOLS).
-# A run launched for signed-in browser work (access.py): its runner's own configuration gives it a browser the human
-# signed in to the bound target's site. The board attaches nothing; it only lets this run attest a desktop probe.
+# A signed-in route (access.py) declares a profile or runner browser. Its sign-in can expire at any time.
 SIGNED_IN_PROMPT = (
-    " This run was launched where the human configured a browser already signed in to the bound target's site (the "
+    " This run was launched with a browser configured for the bound target's site (the "
     "signed_in_browser MCP server when this run has it, else the runner's own browser tools). Use only that browser "
     "for the bound target. To upload a file with it, first copy the file into the directory its tool results report "
-    "for saved files, then pass that copy's absolute path. Before any browser step, probe it: "
-    "board_browser_begin_probe, then board_browser_probe with context kind \"desktop\" from this run. If the site asks "
-    "you to sign in, do not enter credentials: report it with board_browser_failure and block the request with that "
-    "reason so the human can sign in again.")
+    "for saved files, then pass that copy's absolute path. Before any changes, check the browser supports the "
+    "requested verification. Begin an authorized desktop probe with board_browser_begin_probe, then use "
+    "board_browser_probe on success. If the site asks you to sign in, never enter credentials. Use "
+    "board_browser_failure with failure=sign_in_required, the attempt_id and the original desktop target and "
+    "context. Block the request, identifying the returned machine, agent and origin for sign-in. The human must "
+    "sign in to that exact profile and confirm it in board Settings.")
 HEADLESS_BROWSER_SERVER = "headless_browser"
 # The only browser tools a dispatched run may call, each approved for that run (and nothing else enabled: Codex's
 # `enabled_tools` is the control; a tool a newer Playwright adds stays hidden until it is added here).
@@ -721,17 +722,23 @@ SIGNED_IN_BROWSER_SERVER = "signed_in_browser"
 SIGNED_IN_BROWSER_TOOLS = HEADLESS_BROWSER_TOOLS + ("browser_file_upload",)
 
 
-def validate_browser_profiles(value: Any) -> dict[str, str]:
-    """origin (canonical, as access.py) -> absolute, normalized profile directory."""
+def validate_browser_profiles(value: Any) -> tuple[dict[str, str], frozenset[str]]:
+    """(origin (canonical, as access.py) -> absolute, normalized profile directory, the origins whose entry says
+    `signed_in_desktop = true`). Only those profiles count as a signed-in desktop browser (DispatchConfig.access_for):
+    the human sets it after signing the profile in, since a dispatched run drives the profile headless."""
     where = "[dispatch.browser_profiles]"
     if not isinstance(value, dict):
         raise ValueError(f"{where} maps an origin to {{ user_data_dir = \"/absolute/dir\" }}")
     out: dict[str, str] = {}
+    desktop: set[str] = set()
     home = os.path.realpath(os.path.expanduser("~"))
     for origin, entry in value.items():
         key = access.canonical(access.BROWSER + origin, where)[len(access.BROWSER):]
-        if not isinstance(entry, dict) or set(entry) != {"user_data_dir"}:
-            raise ValueError(f"{where} {origin!r} needs exactly user_data_dir")
+        if (not isinstance(entry, dict) or "user_data_dir" not in entry
+                or not set(entry) <= {"user_data_dir", "signed_in_desktop"}):
+            raise ValueError(f"{where} {origin!r} needs user_data_dir and at most signed_in_desktop")
+        if not isinstance(entry.get("signed_in_desktop", False), bool):
+            raise ValueError(f"{where} {origin!r} signed_in_desktop must be true or false")
         d = entry["user_data_dir"]
         if (not isinstance(d, str) or _has_control(d) or not os.path.isabs(d) or os.path.normpath(d) != d
                 or d in ("/", home) or "{" in d or "}" in d):
@@ -739,7 +746,9 @@ def validate_browser_profiles(value: Any) -> dict[str, str]:
         if key in out:
             raise ValueError(f"{where} lists {key} twice")
         out[key] = d
-    return out
+        if entry.get("signed_in_desktop"):
+            desktop.add(key)
+    return out, frozenset(desktop)
 
 
 def signed_in_browser_overrides(config: "HeadlessBrowserConfig", profile_dir: str, output_dir: str) -> list[str]:
@@ -766,6 +775,15 @@ def signed_in_profile(config: "DispatchConfig", agent: str, runtime: str | None,
     if len(dirs) != 1 or None in dirs:
         return None
     return dirs.pop()
+
+
+def needs_desktop_pickup(origin: str, agent: str) -> str:
+    """Why a desktop-bound browser request is held at dispatch instead of launched."""
+    return (f'needs desktop pickup: browser work for {origin} binds execution_context "desktop", and no runner for '
+            f'{agent} or another agent holds a signed-in desktop browser for it ([dispatch.runner_access]). A '
+            '[dispatch.browser_profiles] profile counts only with signed_in_desktop = true: a dispatched run drives '
+            'it headless, not the signed-in desktop browser. Pick it up from a signed-in desktop session (e.g. the '
+            'Codex desktop app).')
 
 
 def _forbidden_env(name: str) -> bool:
@@ -870,6 +888,56 @@ def _within(path: str, root: str) -> bool:
     target = _ident(os.path.realpath(root))
     return target[0] != "missing" and target in _chain(os.path.realpath(path))
 
+
+def execution_workspace(cwd: str, argv: list[str]) -> str:
+    """Resolve the last Codex --cd/-C against the child process cwd, preserving symlink traversal."""
+    dirs = agent_accounts.codex_workspaces(argv) if uses_codex(argv) else []
+    return os.path.join(cwd, dirs[-1]) if dirs else cwd
+
+
+def planned_workspace(cwd: str, template: list[str], thread_id: int) -> str:
+    return execution_workspace(cwd, render_argv(template, prompt="{prompt}", project=cwd, thread_id=thread_id))
+
+
+def plain_output(out: str) -> bool:
+    return (isinstance(out, str) and os.path.isabs(out) and not _has_control(out) and len(out) <= 1024
+            and "//" not in out and not any(part in (".", "..") for part in out.split("/")))
+
+
+def local_output_blocker(cwd: str, roots: list[str], outputs: list[str], configured: bool = False) -> str | None:
+    """The executing machine verifies real paths and writable ancestors using only its own configuration."""
+    for r in roots:
+        if not os.path.isdir(r) or os.path.realpath(r) != r:
+            return (f"extra writable root {r} for this project no longer exists or is now a symlink; fix "
+                    "[dispatch.writable_roots] in board.local.toml and restart the dispatcher")
+    if not outputs:
+        return None
+    allowed = [cwd] + roots
+    for out in dict.fromkeys(outputs):
+        if not plain_output(out):
+            return f"declared output {out[:200]!r} is not a plain absolute path; retarget the output"
+        if not any(_within(out, root) for root in allowed):
+            if roots:
+                extra = "extra roots " + ", ".join(roots)
+            elif configured:
+                extra = ("no extra roots: this runner cannot be given [dispatch.writable_roots] (only Codex "
+                         "and unscoped Claude runners can)")
+            else:
+                extra = "no extra roots configured for this project"
+            return (f"output {out} is outside this run's writable roots (run dir {cwd}; {extra}); ask the "
+                    "human to add it to [dispatch.writable_roots] or retarget the output")
+        real = os.path.realpath(out)
+        probe = real
+        while not os.path.lexists(probe):
+            probe = os.path.dirname(probe)
+        if os.path.isdir(probe):
+            ok = os.access(probe, os.W_OK | os.X_OK)
+        else:
+            ok = probe == real and os.path.isfile(probe) and os.access(probe, os.W_OK)
+        if not ok:
+            return (f"output {out} cannot be written: {probe} is not a directory the dispatcher's user can "
+                    "write; fix its permissions or retarget the output")
+    return None
 
 def protected_paths(settings: Settings | None = None) -> tuple[list[str], list[str]]:
     """(directories, files) a writable root may neither be inside nor contain: the agents' token files and
@@ -1039,7 +1107,8 @@ SUCCESSOR_FULL = "successor_full"       # (C3-2c-d) every eligible holder of the
 HANDOFF_CHECK_FAILED = "handoff_check_failed"   # (C3-2c-d) a handoff's eligibility could not be read: it waits
 BROWSER_DENIED = "browser_denied"       # (C3-2c-d) the request's browser target is denied by policy now
 SUCCESSOR_UNREADY = "successor_unready"     # (follow-up to #157) an eligible holder's sign-in is on unready nodes only
-SAID_WAITS = (SUCCESSOR_FULL, HANDOFF_CHECK_FAILED, SUCCESSOR_UNREADY)  # (C3-2c-d) the WAITs kept as `deferred`
+SUCCESSOR_SIGN_IN = access.SUCCESSOR_SIGN_IN
+SAID_WAITS = (SUCCESSOR_FULL, HANDOFF_CHECK_FAILED, SUCCESSOR_UNREADY, SUCCESSOR_SIGN_IN)
 DENIAL_CLEARED = "denial_cleared"   # (C3-2c-d) a failed start's cause, a browser denial, no longer held at its settlement
 
 
@@ -1103,6 +1172,7 @@ class Decision:
     successor: tuple | None = None      # HANDOFF: the ONE (agent, route) selected in the snapshot, or None
     request_row: dict | None = None     # HANDOFF: the original's request row as the snapshot read it
     access: list = field(default_factory=list)          # REMOTE: the node's declared access for this runner
+    output_roots: tuple[str, ...] | None = None                 # REMOTE: this node and runner's declared paths
     capability: dict = field(default_factory=dict)      # REMOTE: its runner key and whether it attaches a browser
     seen: float | None = None           # REMOTE: the node's last hello (freshness)
     ready_at: float | None = None       # REMOTE: the time of its readiness statement
@@ -1410,6 +1480,7 @@ class DispatchConfig:
     headless_browser: HeadlessBrowserConfig = field(default_factory=HeadlessBrowserConfig)
     runner_access: dict[str, list[str]] = field(default_factory=dict)   # runner key -> access it holds here (access.py)
     browser_profiles: dict[str, str] = field(default_factory=dict)      # origin -> signed-in profile dir (Codex runs)
+    desktop_profiles: frozenset[str] = frozenset()   # origins whose profile counts as a signed-in desktop browser
     live_minutes: float = 2.0
     poll_seconds: float = 5.0
     timeout_minutes: float = 30.0
@@ -1522,7 +1593,7 @@ class DispatchConfig:
             elif k == "runner_access":
                 c.runner_access = access.parse_table(v)
             elif k == "browser_profiles":
-                c.browser_profiles = validate_browser_profiles(v)
+                c.browser_profiles, c.desktop_profiles = validate_browser_profiles(v)
             elif k == "sessions":
                 c.sessions = SessionsConfig.from_dict(v)
             elif k == "runs":
@@ -1612,9 +1683,19 @@ class DispatchConfig:
         return list(roots) if roots and self.writable_roots_kind(template, project) else []
 
     def access_for(self, agent: str, runtime: str | None) -> list[str]:
-        """The access this agent's runner (by name, else runtime) holds on this machine ([dispatch.runner_access])."""
+        """The access this agent's runner (by name, else runtime) holds on this machine ([dispatch.runner_access]).
+
+        A signed-in browser that would come only from a [dispatch.browser_profiles] profile counts only when its entry
+        says `signed_in_desktop = true`: the run drives that profile through a headless Playwright server, which is not
+        the human's signed-in desktop browser (execution_context "desktop"), so an unflagged profile could only land on
+        a sign-in page. That work needs desktop pickup.
+        """
         key = self.runner_key(agent, runtime)
-        return list(self.runner_access.get(key, [])) if key is not None else []
+        if key is None:
+            return []
+        return [a for a in self.runner_access.get(key, []) if not (
+            a.startswith(access.BROWSER) and a[len(access.BROWSER):] not in self.desktop_profiles
+            and signed_in_profile(self, agent, runtime, [a[len(access.BROWSER):]]))]
 
     def runner_home(self, agent: str, runtime: str | None) -> tuple[str, str] | None:
         """(variable, account folder) for this agent's runner (by name, else runtime), or None: it has no
@@ -1999,6 +2080,8 @@ def check_orphans(board: Board, probe: Probe, exclude: set[str] = frozenset(), n
                          "note": "ended while no dispatcher was watching it (exit code unknown)"}
             if stop_mode is not None and d["run_id"] in (ended_as or {}):
                 ended["stop_mode"] = stop_mode
+            if d.get("node"):
+                ended |= node_preflight_fields(nodes.run(board, d["run_id"]))
             updates.append(ended)
             remove_browser_output(d)
             continue
@@ -2028,18 +2111,37 @@ REFUSED_TEXT = {"refused_key_off": "its node refused it before start: that node 
                                                    "that node"}
 
 
+def node_preflight_fields(hub_record: Any) -> dict:
+    """Only fixed no-start codes from the assigned node, never its free-form error text."""
+    if not isinstance(hub_record, dict) or hub_record.get("state") != "ended" or hub_record.get("pid") is not None:
+        return {}
+    disposition = hub_record.get("disposition")
+    if run_attempts.supervised(hub_record) and (not isinstance(disposition, dict) or disposition.get("go") is not False):
+        return {}
+    if not hub_record.get("node"):
+        return {}
+    code = hub_record.get("error")
+    if code == "checkout_unavailable":
+        fix = "check [dispatch.worktrees] and Git access for this runner"
+    elif code == "output_unavailable":
+        fix = "check the declared output, its permissions and [dispatch.writable_roots]"
+    else:
+        return {}
+    return {"node_preflight": code, "error": f"{code} on node {hub_record['node']}: {fix}"}
+
+
 def refusal_fields(hub_record: Any) -> dict:
     """(C3-2c-c part 2) What a supervised run's dispatch record takes when its node refused it before GO with a typed
     reason (`run_attempts.refused_before_go`): the reason (`refused_before_go`) and a fixed text as its error. Its
     requests are then settled as a failed start's: blocked, never requeued (`_requeues`: a missing prerequisite on that
     node is not fixed by launching again, requeue.py's rule for a start that failed). {} for every other release."""
     why = run_attempts.refused_before_go(hub_record)
-    return {"refused_before_go": why, "error": REFUSED_TEXT[why]} if why is not None else {}
+    return {"refused_before_go": why, "error": REFUSED_TEXT[why]} if why else node_preflight_fields(hub_record)
 
 
 def _requeues(rec: dict) -> bool:
     """`requeue.requeue_stop`, except for a run its node refused before GO (C3-2c-c part 2: a failed start)."""
-    return requeue.requeue_stop(rec) and not rec.get("refused_before_go")
+    return requeue.requeue_stop(rec) and not rec.get("refused_before_go") and not rec.get("node_preflight")
 
 
 def _supervised_orphan(c, board: Board, scanned: dict, note: str, ended_as: dict[str, str] | None,
@@ -2356,7 +2458,8 @@ class Dispatcher:
                          or self._headless_blocker(agent, post["thread_id"], ids, **_given(decision))
                          or self._output_blocker(agent, rule, ids, self._run_dir_for(agent, rule["project"],
                                                                                       post["thread_id"], item, False,
-                                                                                      **_given(decision))))
+                                                                                      **_given(decision)),
+                                                 item, **_given(decision)))
                 if error is None:
                     # (structure P) the requeue is guarded: inside its transaction the requirements must still be the
                     # ones the clean result was computed for (the one comparison) and, against that same snapshot, no
@@ -2579,6 +2682,8 @@ class Dispatcher:
             t = self.board.now()
             dest = (self._destination(agent, project, thread_id, item, inbox, **_given(decision))
                     if isinstance(project, str) else None)
+            if decision is None and "output_node" in item and item.pop("output_node") != dest:
+                return ROUTE_CHANGED
             if decision is not None and (why := self._route_check(decision)) is not None:
                 # (C3-2c-d, closing the bot's finding on 312e9dc and window 1) the decision's route no longer holds
                 # (its node unready, gone from this route, or full): refused before anything is charged, and the
@@ -2868,7 +2973,7 @@ class Dispatcher:
                                                         **_given(decision))
                 error = error or self._output_blocker(agent, rule, [item['post_id']] if item.get('post_id') else [],
                                                       self._run_dir_for(agent, rule['project'], thread_id, item, inbox,
-                                                                        **_given(decision)))
+                                                                        **_given(decision)), item, **_given(decision))
             if delivery is not None:
                 configured_cwd = self.config.run_dir(rule['project'])
                 if not configured_cwd or os.path.realpath(configured_cwd) != os.path.realpath(delivery['cwd']):
@@ -3173,6 +3278,7 @@ class Dispatcher:
                 d.kind = REMOTE
                 info = nodes._get(self.board.conn, nodes.NODE_PREFIX + node) or {}
                 key = nodes.runner_key(info, agent, d.runtime) or ""
+                d.output_roots = nodes.output_roots(info, project, agent, d.runtime)
                 d.access = list((info.get("access") or {}).get(key, []))
                 d.capability = {"runner": key, "headless_browser": key in info.get("headless_browser", [])}
                 d.seen, d.ready_at = info.get("last_seen"), nodes.readiness_at(info)
@@ -3204,7 +3310,8 @@ class Dispatcher:
         # (structure P) the requirement the handoff carries, from the decision's snapshot (selection rereads nothing)
         captured = next((r for r in d.snapshot.own if r['post_id'] == d.post_id
                          and r['recipient'] == rows[0]['recipient']), None)
-        rules, full = self.board.active_dispatch_rules(self.human), False
+        rules = self.board.active_dispatch_rules(self.human)
+        full = held = False
         # (follow-up to #157) then each other holder whose sign-in is only on nodes not ready now (`nodes.unready`,
         # read in this snapshot), as (agent, None), judged by the same checks after every ready holder
         unready = {}
@@ -3235,6 +3342,9 @@ class Dispatcher:
                 log.info("request %s waits for %s, whose sign-in is on nodes not ready now (%s)", d.post_id, to_agent,
                          ", ".join(f"{n}: {why}" for n, why in unready[to_agent].items()))
                 return d
+            if self._successor_hold(d.project, to_agent, route, d.signed_in):
+                held = True
+                continue
             if self._signed_in_route(to_agent, d.project, d.signed_in) != route:
                 full = True     # (it holds the sign-in, room aside, but has no room now)
                 continue
@@ -3245,10 +3355,12 @@ class Dispatcher:
             return d
         if full:
             d.kind, d.wait = WAIT, SUCCESSOR_FULL
+        elif held:
+            d.kind, d.wait = WAIT, SUCCESSOR_SIGN_IN
         return d
 
     def _holders(self, exclude: str, project: str, origins: list[str]) -> list[tuple[str, str]]:
-        """(C3-2c-d) `_access_agents`' holders as routes ("local" or a node), for the handoff's decision and its
+        """Declared holders as routes ("local" or a node), for the handoff's decision and its
         revalidation: other active agents whose runner holds a signed-in browser for these origins, in name order."""
         out = []
         for row in self.board.conn.execute("SELECT name FROM agents WHERE is_human=0 AND active=1 ORDER BY name"):
@@ -3275,6 +3387,10 @@ class Dispatcher:
             return BROWSER_DENIED
         if d.kind != REMOTE or d.node is None:
             return None
+        if d.post_id and self._declared_outputs([d.post_id]):
+            info = nodes._get(self.board.conn, nodes.NODE_PREFIX + d.node) or {}
+            if nodes.output_roots(info, d.project, d.agent, d.runtime) != d.output_roots:
+                return nodes.ROUTE_GONE
         return nodes.fits(self.board, d.node, d.project, d.agent, d.runtime, self.config.nodes, **d.needs())
 
     # (C3-2c-d) `_node_wait`, the bot's three rechecks of readiness, is gone: with the key on every step takes the
@@ -3324,17 +3440,12 @@ class Dispatcher:
         return nodes.node_for(self.board, project, agent, self._runtime(agent), self.config.nodes,
                               browser_origins=origins, room=room, ready=self.supervised_runs)
 
-    def _access_agents(self, exclude: str, project: str, origins: list[str]) -> list[tuple[str, str]]:
-        """Other agents whose runner (here or on a node) holds a signed-in browser for these origins, as (agent, where),
-        in name order."""
-        out = []
-        for row in self.board.conn.execute("SELECT name FROM agents WHERE is_human=0 AND active=1 ORDER BY name"):
-            if row['name'] == exclude:
-                continue
-            where = self._signed_in_route(row['name'], project, origins, room=False)
-            if where is not None:
-                out.append((row['name'], "the board's machine" if where == "local" else f"node {where}"))
-        return out
+    def _successor_hold(self, project: str, agent: str, route: str, origins: list[str]) -> str | None:
+        """A held route still belongs to its addressed agent, but cannot accept a handoff."""
+        from . import browser_readiness
+        if browser_readiness.sign_in_blocker(self.board, project, agent, route, origins):
+            return SUCCESSOR_SIGN_IN
+        return None
 
     def _dispatchable(self, rules: list[dict], agent: str, thread_id: int, now: float) -> bool:
         """Whether a request posted to `agent` in this thread now would be launched: an approval (workstream rule or
@@ -3362,16 +3473,26 @@ class Dispatcher:
         post = self.board.conn.execute('SELECT * FROM posts WHERE id=?', (post_id,)).fetchone()
         rows = [r for r in requests.for_post(self.board, post) if r['assigned_agent'] == agent
                 and r['state'] in ('queued', 'blocked')] if post is not None else []
-        for to_agent, where in self._access_agents(agent, project, origins):
+        held = False
+        for to_agent, route in self._holders(agent, project, origins):
             if not rows:
                 break
             if not self._dispatchable(rules, to_agent, item['thread_id'], now):
                 continue   # it would never be launched: try the next holder
             if self._account_blocker(to_agent, item):
                 continue   # the hub's opt-in list bars it from the thread's project (agent_accounts.py): the next
+            where = "the board's machine" if route == "local" else f"node {route}"
             try:
+                if self._successor_hold(project, to_agent, route, origins):
+                    # A sign-in can only unblock a handoff that the task already authorizes.
+                    if access.handoff_refusal(self.board, self.human, post_id, rows[0]['recipient'], to_agent) is None:
+                        held = True
+                    continue
                 successor = access.route_successor(self.board, self.human, post_id, rows[0]['recipient'], to_agent,
-                                                   origins, where)
+                                                   origins, where, machine=route)
+            except access.HandoffDeferred as e:
+                item["deferred"] = {"reason": e.why, "node": None}
+                return DEFERRED
             except Exception as e:
                 log.warning("could not route request %s by access to %s: %s", post_id, to_agent, e)
                 continue
@@ -3383,6 +3504,9 @@ class Dispatcher:
             log.info("routed request %s from %s to %s (%s holds a signed-in browser for %s)",
                      post_id, agent, to_agent, where, ", ".join(origins))
             return True
+        if held:
+            item["deferred"] = {"reason": SUCCESSOR_SIGN_IN, "node": None}
+            return DEFERRED
         return False
 
     def _hand_off(self, item: dict, agent: str, rule: dict, now: float, decision: Decision) -> bool | str:
@@ -3467,7 +3591,7 @@ class Dispatcher:
             # (Sol's review of 20980fe) its signed-in browser in use now (one signed-in run per machine): not handed off
             if self._signed_in_busy(route):
                 return "successor_busy"
-            return None
+            return self._successor_hold(project, to_agent, route, origins)
         return check
 
     def _account_blocker(self, agent: str, item: dict | None) -> str | None:
@@ -3518,7 +3642,8 @@ class Dispatcher:
             except ValueError as e:
                 return str(e)
         elif uses_codex(template):
-            blocker = git_run_directory_blocker(cwd, child_env(agent, self.config, runtime=self._runtime(agent)))
+            workspace = planned_workspace(cwd, template, (item or {}).get("thread_id") or 0)
+            blocker = git_run_directory_blocker(workspace, child_env(agent, self.config, runtime=self._runtime(agent)))
             if blocker:
                 return blocker
         return codex_approval_reminder(template)
@@ -3554,51 +3679,37 @@ class Dispatcher:
                         and isinstance(r.get("path"), str)]
         return outputs
 
-    def _output_blocker(self, agent: str, rule: dict, request_ids: list[int], cwd: str | None = None) -> str | None:
-        """Before reserving a launch: every output the triggering request(s) declared (refs of kind "output", the
-        structured field only, never post text) must lie inside this run's directory or one of the extra writable
-        roots it will get, and its nearest existing directory must be writable. A configured root that has gone
-        away (or turned into a symlink) since the dispatcher started fails too. A failure is a capability blocker:
-        recorded on the request, no launch budget spent."""
+    def _output_blocker(self, agent: str, rule: dict, request_ids: list[int], cwd: str,
+                        item: dict, decision: Decision | None = None) -> str | None:
+        """Use the destination's paths. The hub cannot check existence, links or permissions on a node."""
         project = rule["project"]
-        cwd = cwd or self.config.run_dir(project)   # the directory the runner actually gets (_run_dir_for)
-        template = self._runner(agent)
-        roots = self.config.extra_roots(template, project)
-        for r in roots:
-            if not os.path.isdir(r) or os.path.realpath(r) != r:
-                return (f"extra writable root {r} for this project no longer exists or is now a symlink; fix "
-                        "[dispatch.writable_roots] in board.local.toml and restart the dispatcher")
         outputs = self._declared_outputs(request_ids)
-        if not outputs:
+        if decision is not None:
+            node, roots = decision.node, decision.output_roots
+        elif not item.get("managed") and (outputs or self.config.writable_roots):
+            # Ordinary routing resolves again under the reservation lock. Check for drift there.
+            node = self._destination(agent, project, item["thread_id"], dict(item), False)
+            info = nodes._get(self.board.conn, nodes.NODE_PREFIX + node) if node else None
+            roots = nodes.output_roots(info or {}, project, agent, self._runtime(agent))
+            if outputs:
+                item["output_node"] = node
+        else:
+            node = None
+        if node is not None:
+            if outputs and roots is None:
+                return (f"output_unavailable: upgrade and restart node {node} so it can verify declared outputs "
+                        "before launch")
+            for out in outputs:
+                if not plain_output(out):
+                    return f"declared output {out[:200]!r} is not a plain absolute path; retarget the output"
+                if roots and not any(out.rstrip("/") == root or nodes.under_roots(out, [root]) for root in roots):
+                    return (f"output_unavailable: output {out} is outside the writable roots on node {node}. "
+                            "Check that node's project mapping and [dispatch.writable_roots] or retarget the output")
             return None
-        allowed = [cwd] + roots
-        for out in dict.fromkeys(outputs):
-            if (not os.path.isabs(out) or _has_control(out) or len(out) > 1024
-                    or any(part in (".", "..") for part in out.split("/"))):
-                return f"declared output {out[:200]!r} is not a plain absolute path; retarget the output"
-            if not any(_within(out, root) for root in allowed):
-                configured = self.config.writable_roots.get(project.rstrip("/") or "/", [])
-                if roots:
-                    extra = "extra roots " + ", ".join(roots)
-                elif configured:
-                    extra = ("no extra roots: this runner cannot be given [dispatch.writable_roots] (only Codex "
-                             "and unscoped Claude runners can)")
-                else:
-                    extra = "no extra roots configured for this project"
-                return (f"output {out} is outside this run's writable roots (run dir {cwd}; {extra}); ask the "
-                        "human to add it to [dispatch.writable_roots] or retarget the output")
-            real = os.path.realpath(out)
-            probe = real
-            while not os.path.lexists(probe):
-                probe = os.path.dirname(probe)
-            if os.path.isdir(probe):
-                ok = os.access(probe, os.W_OK | os.X_OK)
-            else:
-                ok = probe == real and os.path.isfile(probe) and os.access(probe, os.W_OK)
-            if not ok:
-                return (f"output {out} cannot be written: {probe} is not a directory the dispatcher's user can "
-                        "write; fix its permissions or retarget the output")
-        return None
+        template = self._runner(agent) or []
+        workspace = planned_workspace(cwd, template, item["thread_id"])
+        return local_output_blocker(workspace, self.config.extra_roots(template, project), outputs,
+                                    bool(self.config.writable_roots.get(project.rstrip("/") or "/")))
 
     def _validated(self, agent: str, thread_id: int, request_ids: list[int], decision: Decision) -> list[dict] | None:
         """(C3-2c-d; the orchestrator's ruling on the review of 8627491) A blocker's ONE read of the request's current
@@ -3654,9 +3765,7 @@ class Dispatcher:
                     if (decision.origin_routes.get(req['origin']) if decision is not None else
                             self._signed_in_route(agent, project, [req['origin']], room=False)) is not None:
                         continue   # a runner here or on a node holds a signed-in browser for it
-                    return (f'Browser work needs a signed-in desktop browser for {req["origin"]}, and no machine declares '
-                            f'one for {agent} ([dispatch.runner_access]) or for another agent. Configure a '
-                            'runner that holds that sign-in, or hand it to a signed-in desktop session.')
+                    return needs_desktop_pickup(req["origin"], agent)
                 if not headless:
                     return ('Browser-bound work needs a verified existing browser session; a generic CLI cannot '
                             'inherit its probe (a Codex runner can be given a scoped headless browser with '
@@ -3690,12 +3799,17 @@ class Dispatcher:
                 project = self.board._thread_row(thread_id)['project']
                 if (decision.origin_routes.get(req['origin']) if decision is not None else
                         self._signed_in_route(agent, project, [req['origin']], room=False)) is None:
-                    return (f'Browser work needs a signed-in desktop browser for {req["origin"]}; no runner for '
-                            f'{agent} declares one ([dispatch.runner_access]). Route to a capable authorized session.')
+                    return needs_desktop_pickup(req["origin"], agent)
         desktop = sorted({req['origin'] for req in required if req['execution_context'] == 'desktop'})
-        if desktop and (decision.where_any if decision is not None else self._signed_in_route(
-                agent, self.board._thread_row(thread_id)['project'], desktop, room=False)) == "local" \
-                and signed_in_profile(self.config, agent, self._runtime(agent), desktop) is not None:
+        where = None
+        if desktop:
+            project = self.board._thread_row(thread_id)['project']
+            where = ((decision.where or decision.where_any) if decision is not None else
+                     self._signed_in_route(agent, project, desktop, room=False))
+            held = browser_readiness.sign_in_blocker(self.board, project, agent, where, desktop)
+            if held:
+                return held
+        if where == "local" and signed_in_profile(self.config, agent, self._runtime(agent), desktop) is not None:
             # This machine attaches the signed-in browser server itself: its command must be on the run's PATH.
             env = child_env(agent, self.config, runtime=self._runtime(agent))
             if shutil.which(self.config.headless_browser.command, path=env.get("PATH")) is None:
@@ -3975,6 +4089,11 @@ class Dispatcher:
                     raise Conflict("this continuation's reserved environment holds no signed-in browser for "
                                    + ", ".join(signed_in))
                 node = None if where == "local" else where
+                # Check the reserved machine too: a route chosen with room can differ from the first holder.
+                from . import browser_readiness
+                held = browser_readiness.sign_in_blocker(self.board, project, agent, where, signed_in)
+                if held:
+                    raise Conflict(held)
                 record["browser_access"] = signed_in   # browser_readiness lets this run attest a desktop probe for them
             if node is not None:
                 # Browser-bound work goes to a node that attaches its own scoped headless browser, limited to the
@@ -4000,6 +4119,9 @@ class Dispatcher:
                     "project": project, "prompt": prompt, "timeout_seconds": self.config.timeout_minutes * 60,
                     "kill_grace_seconds": self.config.kill_grace_seconds, "headless_browser": browser,
                     **({"browser_access": signed_in} if signed_in else {})}
+                outputs = self._declared_outputs(record["request_ids"])
+                if outputs:
+                    assignment["outputs"] = outputs
                 if self.supervised_runs:
                     # (C3-2c-b-3, the TEST-ONLY seam) the attempt minted here, both ownership records marked with it
                     # and committed in ONE transaction: published together, or neither
@@ -4095,6 +4217,16 @@ class Dispatcher:
                 blocked = self.config.launch_blocker(agent, self._runtime(agent), cwd, argv=argv)
                 if blocked:
                     raise LookupError(blocked)
+                if not inbox:
+                    # The actual command may name a different workspace or a newly created parallel worktree.
+                    workspace = execution_workspace(cwd, argv)
+                    if uses_codex(argv):
+                        blocked = git_run_directory_blocker(
+                            workspace, child_env(agent, self.config, runtime=self._runtime(agent)))
+                    blocked = blocked or local_output_blocker(workspace, self.config.extra_roots(template, project),
+                                                              self._declared_outputs(record["request_ids"]))
+                    if blocked:
+                        raise LookupError(blocked)
                 if fresh_out is not None:
                     make_browser_output(self.config, fresh_out)     # validated, then made exclusively
                 # On the record (which the cleanup removes) only now that this launch has made it.
@@ -4221,6 +4353,8 @@ class Dispatcher:
         if run_attempts.supervised(rec):
             rec["released_attempt"] = rec.get("attempt")    # (finding 1: the release taken, with the status)
             rec |= refusal_fields(nodes.run(self.board, run.run_id))     # (C3-2c-c part 2: a failed start, once)
+        elif rec.get("node"):
+            rec |= node_preflight_fields(nodes.run(self.board, run.run_id))
         self._record(rec)
         remove_browser_output(rec)
         for post_id in rec.get("request_ids", []):
@@ -4273,6 +4407,7 @@ class Dispatcher:
                 if stopped and requeue.decided(record, post_id):
                     continue    # settled when the run ended; never rewrite an old run record on every tick
                 self._request_failure(post_id, record["agent"],
+                    record["error"] if record.get("node_preflight") else
                     "Runner ended without explicit request completion: " + record.get("status", "unknown"),
                     record["run_id"], stopped=stopped)
             if run_attempts.supervised(record) and record.get("requests_settled") != record.get("attempt"):

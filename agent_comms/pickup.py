@@ -28,6 +28,19 @@ def started_max_age(board):
     return 2 * board.s.lease_ttl_minutes * 60
 
 
+def waiting_deadline(board, post, row):
+    managed = board.conn.execute('SELECT deadline FROM continuations WHERE post_id=?',
+                                 (post['id'],)).fetchone()
+    return managed['deadline'] if managed else waiting_since(board, post, row) + PICKUP_WAIT_SECONDS
+
+
+def progress_deadline(board, row):
+    # classify already checked this exact event. Liveness can stall a request sooner.
+    event = board.conn.execute('SELECT created_at FROM request_events WHERE post_id=? AND recipient=? AND version=?',
+                               (row['post_id'], row['recipient'], row['version'])).fetchone()
+    return event['created_at'] + started_max_age(board) if event else None
+
+
 def classify(board, post, row):
     """(bucket, reason) for one request row: bucket is 'waiting', 'processing' or 'blocked', or None for a finished
     request with matching lifecycle evidence. 'processing' is the in-progress rule: the assigned session itself
@@ -84,9 +97,7 @@ def for_thread(board, p, thread_id):
                 continue
             deadline = None
             if bucket == 'waiting':
-                managed = board.conn.execute('SELECT deadline FROM continuations WHERE post_id=?',
-                                             (post['id'],)).fetchone()
-                deadline = managed['deadline'] if managed else waiting_since(board, post, row) + PICKUP_WAIT_SECONDS
+                deadline = waiting_deadline(board, post, row)
             result[bucket].append({
                 'post_id': post['id'], 'recipient': row['recipient'],
                 'assigned_agent': row['assigned_agent'], 'assigned_session': row['assigned_session'],

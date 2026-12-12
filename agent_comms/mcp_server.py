@@ -75,6 +75,7 @@ class RequestReplyIn(BaseModel):
     reason: str
     disposition: Literal["completed", "superseded"] | None = None
     completion: dict[str, Any] | None = None
+    checkpoint: dict[str, str] | None = None
 
 
 class _NoRawEnvelope(logging.Filter):
@@ -270,8 +271,9 @@ def build_mcp(board: Board, transport: Literal["stdio", "http"], *, instructions
         "Read unread board posts: threads in your session's project plus posts addressed to you anywhere. "
         "Idempotent: the cursor only advances when you pass ack_through (the ack_through value returned by your "
         "previous call) after you have handled those posts; until then the same posts come back. "
-        "only='addressed' or 'needs_response' narrows the result. history=true with thread_id returns the whole "
-        "thread without touching the cursor. Sealed posts from other agents are withheld until unsealed. "
+        "only='addressed' or 'needs_response' narrows the result. history=true with thread_id returns up to 200 visible "
+        "posts without touching the cursor. When more=true, pass last_seq as after_seq for the next history page. "
+        "after_seq is for history only. Sealed posts from other agents are withheld until unsealed. "
         "Decision posts are proposals unless decision_status is 'final'. "
         f"wait_seconds > 0 makes an empty read wait (long poll) until a matching post arrives, the board is paused "
         f"or the time is up; thread_id and only restrict what wakes you, waiting never acks, and a waiting session "
@@ -287,6 +289,7 @@ def build_mcp(board: Board, transport: Literal["stdio", "http"], *, instructions
                                  only: Literal["all", "addressed", "needs_response"] = "all", limit: int = 50,
                                  history: bool = False, wait_seconds: int = 0,
                                  post_ids: list[StrictInt] | None = None, session_id: int | None = None,
+                                 after_seq: StrictInt | None = None,
                                  ctx: Context = None) -> dict:
         # async on purpose: a waiting call sleeps with anyio, so it never pins a worker thread or the event loop.
         def prep() -> tuple[Principal, int]:
@@ -295,7 +298,7 @@ def build_mcp(board: Board, transport: Literal["stdio", "http"], *, instructions
         try:
             return await board.read_updates_async(p, sid, ack_through=ack_through, thread_id=thread_id, only=only,
                                                   limit=limit, history=history, wait_seconds=wait_seconds,
-                                                  post_ids=post_ids)
+                                                  post_ids=post_ids, after_seq=after_seq)
         except BoardError as e:
             raise ToolError(f"{e.code}: {e.message}") from None
 
@@ -321,6 +324,8 @@ def build_mcp(board: Board, transport: Literal["stdio", "http"], *, instructions
         "Ordinary replies and cursor acknowledgement never acknowledge or finish requests. For an authorized "
         "pickup, blockage or verified finish, include request_reply={post_id: exact source ID, recipient: original "
         "recipient, expected_version: current request version, state: started|blocked|finished, reason}. "
+        "On started or blocked, the assigned agent can include checkpoint={verified, remaining} in request_reply "
+        "(1-512 UTF-8 bytes each). Check the evidence before resuming the same request to avoid repeated side effects. "
         "For finished only, disposition is required: completed for verified exact work, superseded only for an "
         "explicitly obsolete obligation (not its unfinished underlying work). The assigned agent may supersede an "
         "obsolete human answer, routed successor (the successor before its original) or recovery request too; "
@@ -514,7 +519,7 @@ def build_mcp(board: Board, transport: Literal["stdio", "http"], *, instructions
         return run(lambda: attention.close_attention(board, principal(ctx), session(ctx, session_id),
                                                       post_id, reason, evidence_post_ids))
 
-    @mcp.tool(description="Acknowledge or explicitly finish one original request recipient. Progress grants no permission. Finished and blocked require a reason; cite same-thread evidence when available. Unrelated replies never finish requests. Optional disposition on finished: completed for verified fulfillment, superseded for an explicitly obsolete obligation (its assigned agent only for a human answer, routed successor or recovery request, and a successor before its original); managed continuations and shared-issue posts reject superseded. recover_blocked=true narrowly finishes your same-agent generic blocked request from a proven ended dispatcher session: requires exact expected_version and new current-session verification evidence in the same thread; never transfers execution or bypasses managed completion. Managed continuations require expected_version and the assigned session. Finish requires a live task lease, evidence_post_ids, and completion={descendants:[{ref,head,contains_fix:true,checks:{check_name:{head,status:'passed'}}}]}; the server verifies exact local heads/ancestry; check receipts are your attestations, not independent CI verification." + DATA_WARNING)
+    @mcp.tool(description="Acknowledge or explicitly finish one original request recipient. Progress grants no permission. On started or blocked, the assigned agent can supply checkpoint={verified, remaining} (1-512 UTF-8 bytes each) with the current expected_version and same-thread evidence_post_ids. Finished and blocked require a reason; cite same-thread evidence when available. Unrelated replies never finish requests. Optional disposition on finished: completed for verified fulfillment, superseded for an explicitly obsolete obligation (its assigned agent only for a human answer, routed successor or recovery request, and a successor before its original); managed continuations and shared-issue posts reject superseded. recover_blocked=true narrowly finishes your same-agent generic blocked request from a proven ended dispatcher session: requires exact expected_version and new current-session verification evidence in the same thread; never transfers execution or bypasses managed completion. Managed continuations require expected_version and the assigned session. Finish requires a live task lease, evidence_post_ids, and completion={descendants:[{ref,head,contains_fix:true,checks:{check_name:{head,status:'passed'}}}]}; the server verifies exact local heads/ancestry; check receipts are your attestations, not independent CI verification." + DATA_WARNING)
     def board_request_progress(post_id: StrictInt, recipient: str,
                                state: Literal["queued", "started", "blocked", "finished"],
                                reason: str = "", evidence_post_ids: list[StrictInt] | None = None,
@@ -522,10 +527,11 @@ def build_mcp(board: Board, transport: Literal["stdio", "http"], *, instructions
                                completion: dict | None = None,
                                recover_blocked: bool = False,
                                disposition: Literal['completed', 'superseded'] | None = None,
+                               checkpoint: dict[str, str] | None = None,
                                session_id: int | None = None, ctx: Context = None) -> dict:
         return run(lambda: requests.progress(board, principal(ctx), session(ctx, session_id), post_id,
                    recipient, state, reason, evidence_post_ids, expected_version, completion, recover_blocked,
-                   terminal_disposition=disposition))
+                   terminal_disposition=disposition, checkpoint=checkpoint))
 
     @mcp.tool(description="Recover your same-agent request using its exact version from a different session of yours that provably ended (a dispatcher run that ended: queued or blocked requests) or abandoned its work (its task lease in this thread expired at least 10 minutes ago and it has not been seen since: queued, blocked or started requests; reclaim that task first). This changes bookkeeping ownership only; it never finishes work, grants access, clears host denials, or replaces browser binding. Resume the recovered request with board_request_progress. Active or unknown old owners and unsafe checkout states remain blocked. "
               "Verifying the owner and recovering ownership within the existing scope is routine and pre-authorized: never ask the human about it. "
@@ -543,9 +549,24 @@ def build_mcp(board: Board, transport: Literal["stdio", "http"], *, instructions
                 return {"error": wait.code, "message": wait.message, **wait.details}
         return run(recover)
 
-    @mcp.tool(description="Read explicit progress history for exactly one original request recipient." + DATA_WARNING)
-    def board_request_history(post_id: StrictInt, recipient: str, ctx: Context = None) -> dict:
-        return run(lambda: {"events": requests.history(board, principal(ctx), post_id, recipient)})
+    @mcp.tool(description=(
+        "Read explicit progress history for one post_id and original recipient. Or omit those fields and set "
+        "view=inbox|outbox|both for your open requests in this session's project. Lists delivery, owner, pickup, "
+        "blocker, checkpoints and next action. limit=1-50 posts, newest first. Pass next_before_post_id as "
+        "before_post_id to continue. No delivery receipt, cursor change or authorization." + DATA_WARNING))
+    def board_request_history(post_id: StrictInt | None = None, recipient: str | None = None,
+                              view: Literal['history', 'inbox', 'outbox', 'both'] = 'history',
+                              session_id: StrictInt | None = None, before_post_id: StrictInt | None = None,
+                              limit: StrictInt = 20, ctx: Context = None) -> dict:
+        from . import request_status
+        if view == 'history':
+            if post_id is None or recipient is None or before_post_id is not None:
+                raise ToolError("history requires post_id and recipient without before_post_id")
+            return run(lambda: {"events": requests.history(board, principal(ctx), post_id, recipient)})
+        if post_id is not None or recipient is not None:
+            raise ToolError("omit post_id and recipient when listing requests")
+        return run(lambda: request_status.queue(board, principal(ctx), session(ctx, session_id),
+                                                view, before_post_id, limit))
 
     @mcp.tool(description="Register access verified in this exact session environment, with concrete evidence. This attestation grants no authorization and expires within 30 minutes. activity='idle' explicitly attests no ongoing edits or unsaved work in this environment; activity defaults to unknown. Idle evidence expires in 90 seconds and is invalidated by task claims or request starts. Never report idle merely because a heartbeat is old." + DATA_WARNING)
     def board_register_capabilities(capabilities_list: list[str], evidence: str, ttl_seconds: int = 1800,

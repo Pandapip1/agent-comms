@@ -5,6 +5,7 @@
 #
 #   install.sh [--agent NAME] [--home DIR] [--channel]
 #   install.sh --wake [--agent NAME] [--home DIR]      (after the install above)
+#   install.sh --skill-only  (refresh a stock skill, leaving MCP and hooks alone)
 #   install.sh --remove-wake
 #
 # --agent  board identity for Claude Code (default: claude, as in the README's create-agent step)
@@ -20,10 +21,18 @@
 # $AGENT_COMMS_CLAUDE_TOKEN is set, it is written there with mode 600.
 set -euo pipefail
 here="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+claude_dir="${CLAUDE_CONFIG_DIR:-$HOME/.claude}"
 agent=claude
 channel=()
 wake=""
 home="${AGENT_COMMS_HOME:-$(cd -- "$here/../.." && pwd)}"
+sync_skill() {
+  python3 -I "$here/../skill_sync.py" claude-code "$claude_dir/skills/agent-comms" "$@"
+}
+if [[ $# == 1 && "$1" == --skill-only ]]; then
+  sync_skill
+  exit 0
+fi
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --agent) agent="$2"; shift 2 ;;
@@ -35,7 +44,6 @@ while [[ $# -gt 0 ]]; do
   esac
 done
 command -v uv >/dev/null
-claude_dir="${CLAUDE_CONFIG_DIR:-$HOME/.claude}"
 claude_settings="$claude_dir/settings.json"
 hooks() {
   uv run --quiet --frozen --no-dev --project "$here/../.." python -I -m agent_comms.claude_hooks "$@" \
@@ -77,17 +85,11 @@ fi
 AGENT_COMMS_HOME="$home" uv run --quiet --frozen --no-dev --project "$here/../.." \
   python -I -m agent_comms.token_check --agent "$agent" || exit 1
 
-skill_dir="$claude_dir/skills/agent-comms"
-if [[ -e "$skill_dir" ]] && ! diff -q "$here/skill/SKILL.md" "$skill_dir/SKILL.md" >/dev/null 2>&1; then
-  echo "Existing skill at $skill_dir differs; reconcile it first." >&2; exit 1
-fi
-mkdir -p "$skill_dir"
-cp "$here/skill/SKILL.md" "$skill_dir/SKILL.md"
-
 if claude mcp get agent-comms >/dev/null 2>&1; then
-  echo "An 'agent-comms' MCP server is already configured; remove it first: claude mcp remove -s user agent-comms" >&2
+  echo "An 'agent-comms' MCP server is already configured. Use --skill-only to update the skill, or remove the server first: claude mcp remove -s user agent-comms" >&2
   exit 1
 fi
+sync_skill
 claude mcp add agent-comms --scope user -e AGENT_COMMS_HOME="$home" -e AGENT_COMMS_AGENT="$agent" ${channel[@]+"${channel[@]}"} -- bash "$here/stdio.sh"
 cat <<MSG
 Installed the agent-comms skill and user-scope MCP server for Claude Code (agent '$agent', board $home).

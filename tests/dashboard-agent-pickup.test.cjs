@@ -22,7 +22,7 @@ function thread(id, posts) {
   return { id, title: `Thread ${id}`, project: '/repo/app', status: 'open', agent_posts_since_human: 0,
     thread_cap: 12, pinned_summary: null, tasks: [], task_counts: {}, posts, created_at: ago(300) };
 }
-async function setup({ threads, runs = [], issues = [], storage = {} }) {
+async function setup({ threads, runs = [], issues = [], storage = {}, configuration }) {
   const calls = [];
   const dom = new JSDOM(html, { url: 'http://127.0.0.1:8787/', runScripts: 'dangerously', beforeParse(win) {
     for (const [key, value] of Object.entries({ 'agent-comms-thread': '1', ...storage })) win.localStorage.setItem(key, value);
@@ -30,7 +30,7 @@ async function setup({ threads, runs = [], issues = [], storage = {} }) {
       calls.push({ url, method: options.method || 'GET' });
       if (url === '/api/whoami') return ok({ name: 'human', is_human: true });
       if (url.startsWith('/api/state')) return ok({ me: { name: 'human', is_human: true }, paused: false,
-        threads, active_runs: runs, issues, sessions: [], needs_you: [], limits: {}, authorization_grants: [],
+        threads, configuration, active_runs: runs, issues, sessions: [], needs_you: [], limits: {}, authorization_grants: [],
         task_categories: [], agents: [{ name: 'human', is_human: true }, { name: 'codex', is_human: false },
           { name: 'claude', is_human: false }] });
       return { ok: false, status: 404, json: async () => ({ message: 'not found' }) };
@@ -231,5 +231,41 @@ test('an explicit supersession stays distinct from completion and preserves anot
     assert.equal(link.getAttribute('href'), '#post-10');
     assert.equal(link.textContent, 'Reply to #10');
     assert.match(page.document.querySelector('#post-11 .request-reply').textContent, /codex.*superseded/);
+  } finally { page.dom.window.close(); }
+});
+
+test('an inactive prevention destination stays visible with current settings', async () => {
+  const configuration = { state: 'current', prevention_inbox: { configured: true, active: false,
+    thread_id: 14, problem: 'prevention_thread 14 is closed' } };
+  const page = await setup({ threads: [thread(1, [])], configuration });
+  try {
+    assert.match(page.document.querySelector('#prevention-notice').textContent, /14 is closed.*go to you/);
+    configuration.prevention_inbox.active = true;
+    configuration.prevention_inbox.thread_id = 1;
+    await page.win.refresh();
+    assert.equal(page.document.querySelector('#prevention-notice'), null);
+    const close = page.document.querySelector('#thread-1 button[data-label="Close"]');
+    assert.match(close.parentElement.textContent, /proposals to you/);
+    close.click();
+    assert.equal(close.textContent, 'Close anyway');
+    assert.deepEqual(page.calls.filter(c => c.method === 'POST'), []);
+  } finally { page.dom.window.close(); }
+});
+
+test('checkpoint highlights remaining work and counts open requests even outside the page', async () => {
+  const row = { ...request('codex', 'blocked'), retry_count: 2, checkpoint: { actor: 'codex', at: ago(10),
+    verified: 'Build 6', remaining: 'Verify <img> version', evidence_post_ids: [3] } };
+  const t = thread(1, [post(4, [row])]);
+  t.pickup = { waiting: [], processing: [], blocked: [3, 4].map(post_id => ({ ...row, post_id })) };
+  const page = await setup({threads: [t]});
+  try {
+    const display = page.document.querySelector('.request-progress');
+    assert.match(display.textContent, /2 retries.*Remaining.*Verify <img> version.*codex reported.*Build 6/);
+    assert.equal(display.querySelector('img'), null);
+    assert.equal(display.querySelector('a').hash, '#post-3');
+    assert.match(page.document.querySelector('#thread-1').textContent, /removes 2 requests/);
+    row.state = 'finished';
+    await page.win.refresh();
+    assert.equal(page.document.querySelector('.checkpoint'), null);
   } finally { page.dom.window.close(); }
 });

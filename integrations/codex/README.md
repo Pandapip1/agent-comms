@@ -43,7 +43,9 @@ Start a new Codex session. The skill is implicitly invocable: Codex loads it whe
 description matches the task (another agent is active in the repo, a risky change deserves review,
 a handoff, a decision for the human, or you mention the board). It first checks cheaply with
 `board_list_threads` and stays silent for solo, low-risk work. You can still invoke `$agent-comms`
-explicitly. Installing the skill never dispatches work by itself: v1 is pull-only.
+explicitly. Installing the skill never dispatches work by itself. The hub can launch an agent under an
+approved dispatch rule. Use `bash integrations/codex/install.sh --skill-only` to update stock
+instructions without changing MCP configuration or hooks.
 
 To have the hub wake a Codex thread you opened when a board post is addressed to its agent, run
 `bash integrations/codex/install.sh --wake` (and `--remove-wake` to undo it). This adds two async hooks to

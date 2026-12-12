@@ -5,6 +5,7 @@
 #
 #   install.sh [--preapprove-board-tools]
 #   install.sh --wake [--agent NAME]     (after the install above)
+#   install.sh --skill-only  (refresh a stock skill, leaving MCP and hooks alone)
 #   install.sh --remove-wake
 #
 # --wake  only add the wake hooks (README "Waking a Codex thread you opened") to Codex's hooks file
@@ -15,15 +16,23 @@
 # --remove-wake  only take those hooks out again (nothing else in the file changes)
 #
 # --preapprove-board-tools  also print the Codex config block that pre-approves the 27 agent-comms board tools
-#     that dispatched runs get (every tool except board_resolve_attention, which stays opt-in) for EVERY Codex
+#     that dispatched runs get (approval for attention and child sessions stays opt-in) for EVERY Codex
 #     session. Optional: dispatched runs (`board dispatch run`) already get these approvals for
 #     that run only, from the -c overrides in the board.toml codex-cli runner. Use this only if you also want
 #     interactive Codex sessions to skip approval for the board tools. Codex CLI 0.157 has no command that saves
 #     tool approvals, so this prints the block for you to paste into ~/.codex/config.toml; it never edits that file.
 set -euo pipefail
+integration_dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 preapprove=0
 wake=""
 agent=codex
+sync_skill() {
+  python3 -I "$integration_dir/../skill_sync.py" codex "$HOME/.agents/skills/agent-comms" "$@"
+}
+if [[ $# == 1 && "$1" == --skill-only ]]; then
+  sync_skill
+  exit 0
+fi
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --preapprove-board-tools) preapprove=1; shift ;;
@@ -31,11 +40,10 @@ while [[ $# -gt 0 ]]; do
     --remove-wake) wake=remove; shift ;;
     --agent) agent="${2:-}"; shift 2 ;;
     *) echo "unknown option: $1" >&2
-       echo "usage: install.sh [--preapprove-board-tools] | --wake [--agent NAME] | --remove-wake" >&2
+       echo "usage: install.sh [--preapprove-board-tools] | --skill-only | --wake [--agent NAME] | --remove-wake" >&2
        exit 2 ;;
   esac
 done
-integration_dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 codex_dir="${CODEX_HOME:-$HOME/.codex}"
 hooks_file="$codex_dir/hooks.json"
 hooks() {
@@ -50,7 +58,6 @@ Removed the agent-comms wake hooks from $hooks_file (if they were there). Every 
 MSG
   exit 0
 fi
-skill_dir="$HOME/.agents/skills/agent-comms"
 board_home="${AGENT_COMMS_HOME:-$HOME/agent-comms}"
 if [[ "$board_home" != /* ]]; then
   echo "AGENT_COMMS_HOME must be an absolute path to the canonical board." >&2
@@ -84,18 +91,10 @@ MSG
 fi
 command -v codex >/dev/null
 command -v uv >/dev/null
-# Preserve any differently authored skill. Re-running with identical content is safe.
-if [[ -e "$skill_dir" ]]; then
-  if ! diff -qr "$integration_dir/skill" "$skill_dir" >/dev/null; then
-    echo "Existing skill differs: $skill_dir. Preserve or reconcile it before installation." >&2
-    exit 1
-  fi
-fi
+sync_skill --check
 # The CLI changes only this MCP entry; token values never appear in argv/config.
 codex mcp add agent-comms --env "AGENT_COMMS_HOME=$board_home" -- bash "$integration_dir/stdio.sh"
-mkdir -p "$skill_dir/agents"
-cp "$integration_dir/skill/SKILL.md" "$skill_dir/SKILL.md"
-cp "$integration_dir/skill/agents/openai.yaml" "$skill_dir/agents/openai.yaml"
+sync_skill
 echo "Installed agent-comms MCP and skill. Start a new Codex session to load the server."
 if [[ "$preapprove" == 1 ]]; then
   cat <<MSG

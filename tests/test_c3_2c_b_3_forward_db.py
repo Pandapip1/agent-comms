@@ -78,9 +78,14 @@ def test_c3_2c_b_3_this_hub_opens_mains_database_and_answers_mains_node_as_main_
 @pytest.mark.parametrize("seamed", [False, True], ids=["node-seam-unset", "node-seam-set"])
 def test_c3_2c_b_3_this_node_speaks_to_a_hub_as_mains_node_did(hubenv, seamed):
     """The pairing MAIN's hub with THIS node: this PR's node, its seam unset (and set: an ordinary assignment is
-    still main's), sends exactly the requests main's node sent in the same scenario (main's hub then answers as it
-    did), and the hub stores the same records main's stored."""
+    still main's), sends main's requests and stores main's records with one addition: the node advertises and
+    the hub records its output mapping. Every other key, including for ordinary assignment reports, stays exact."""
     got = fw.build(code(seamed), hubenv / "build", hubenv / "this.db")
-    assert got["node_sent"] == GOLDEN["build"]["node_sent"]
+    paths = {"dirs": {fw.PROJECT: "<build>/laptop-checkout"}, "roots": {}}
+    assert got["node_sent"] == [
+        [method, path, body | {"output_paths": paths} if path == "/api/nodes/hello" else body]
+        for method, path, body in GOLDEN["build"]["node_sent"]]
     assert got["meta"] == GOLDEN["build"]["meta"]
-    assert rows(hubenv / "this.db") == rows(FIXTURE / "main.sqlite3")
+    expected = rows(FIXTURE / "main.sqlite3")
+    expected["node.info.laptop"]["output_paths"] = paths
+    assert rows(hubenv / "this.db") == expected

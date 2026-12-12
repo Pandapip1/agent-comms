@@ -1167,7 +1167,7 @@ def test_a_signed_in_browser_output_directory_through_a_symlinked_log_folder_is_
         "worktrees": {PROJECT: str(tmp_path / "hub-checkout")},
         "runner_access": {"codex": [access.browser(ORIGIN)]},
         "headless_browser": {"command": "npx", "args": ["--offline", "-y", "@playwright/mcp@0.0.83"], "runners": ["codex"]},
-        "browser_profiles": {ORIGIN: {"user_data_dir": str(profile)}}})
+        "browser_profiles": {ORIGIN: {"user_data_dir": str(profile), "signed_in_desktop": True}}})
     monkeypatch.setattr(dispatch, "codex_approval_reminder", lambda template: None)
     monkeypatch.setattr(dispatch, "codex_config_conflict", lambda env: None)
     (codex_home / "logs").mkdir()
@@ -1207,7 +1207,7 @@ def test_a_node_runs_browser_output_through_a_symlinked_log_folder_is_refused_be
         "runners": {"codex": ["codex", "exec", "{prompt}"]}, "runner_homes": {"codex": str(codex_home)},
         "worktrees": {PROJECT: nenv.node_dir}, "runner_access": {"codex": [access.browser(ORIGIN)]},
         "headless_browser": {"command": "npx", "args": ["--offline", "-y", "@playwright/mcp@0.0.83"], "runners": ["codex"]},
-        "browser_profiles": {ORIGIN: {"user_data_dir": str(profile)}}, "max_concurrent": 1})
+        "browser_profiles": {ORIGIN: {"user_data_dir": str(profile), "signed_in_desktop": True}}, "max_concurrent": 1})
     nenv.node.log_dir = link
     nenv.node.hello()
     allow(nenv, agents=["codex"])
@@ -1238,7 +1238,7 @@ def _signed_in_hub(tmp_path, home, monkeypatch, *, overlap: bool):
         "worktrees": {PROJECT: str(tmp_path / "hub-checkout")},
         "runner_access": {"codex": [access.browser(ORIGIN)]},
         "headless_browser": {"command": "npx", "args": ["--offline", "-y", "@playwright/mcp@0.0.83"], "runners": ["codex"]},
-        "browser_profiles": {ORIGIN: {"user_data_dir": str(profile)}}})
+        "browser_profiles": {ORIGIN: {"user_data_dir": str(profile), "signed_in_desktop": True}}})
     if overlap:
         nenv.d.config.writable_roots = {PROJECT: [str(codex_home)]}
     monkeypatch.setattr(dispatch, "codex_approval_reminder", lambda template: None)
@@ -1288,7 +1288,7 @@ def test_a_pre_existing_output_directory_survives_a_failed_or_refused_node_start
         "runners": {"codex": ["codex", "exec", "{prompt}"]}, "runner_homes": {"codex": str(codex_home)},
         "worktrees": {PROJECT: nenv.node_dir}, "runner_access": {"codex": [access.browser(ORIGIN)]},
         "headless_browser": {"command": "npx", "args": ["--offline", "-y", "@playwright/mcp@0.0.83"], "runners": ["codex"]},
-        "browser_profiles": {ORIGIN: {"user_data_dir": str(profile)}}, "max_concurrent": 1})
+        "browser_profiles": {ORIGIN: {"user_data_dir": str(profile), "signed_in_desktop": True}}, "max_concurrent": 1})
     if overlap:
         nenv.node.config.writable_roots = {PROJECT: [str(codex_home)]}
     nenv.node.hello()
@@ -1332,7 +1332,7 @@ def _signed_in_node(tmp_path, home, monkeypatch, log_dir=None, *, headless_only=
         "worktrees": {PROJECT: nenv.node_dir},
         "headless_browser": {"command": "npx", "args": ["--offline", "-y", "@playwright/mcp@0.0.83"], "runners": ["codex"]},
         **({} if headless_only else {"runner_access": {"codex": [access.browser(ORIGIN)]},
-                                     "browser_profiles": {ORIGIN: {"user_data_dir": str(profile)}}}),
+                                     "browser_profiles": {ORIGIN: {"user_data_dir": str(profile), "signed_in_desktop": True}}}),
         "max_concurrent": 1})
     if log_dir is not None:
         nenv.node.log_dir = log_dir

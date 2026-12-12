@@ -28,9 +28,10 @@ function payloads(gates) {
     '/api/browser/gates': gates === undefined ? undefined : { gates } };
 }
 
-async function setup(gates) {
+async function setup(gates, holds) {
   const calls = [], dialogs = [];
   const data = payloads(gates);
+  if (holds) data['/api/browser/gates'].sign_in_holds = holds;
   const dom = new JSDOM(html, { url: 'http://localhost/#settings', runScripts: 'dangerously', beforeParse(win) {
     for (const name of ['confirm', 'alert', 'prompt']) win[name] = text => { dialogs.push([name, text]); return false; };
     win.fetch = async (u, options) => {
@@ -119,4 +120,23 @@ test('clearing the note disables the button again; no gates and a failed load ea
   assert.match(failed.document.querySelector('#settings-browser-gates').textContent, /Could not load/);
   assert.ok(failed.document.querySelector('#settings-board'), 'the rest of Settings still renders');
   failed.dom.window.close();
+});
+
+test('sign-in restoration uses the observed record and never clears a permission gate', async () => {
+  const hold = {project: '/app', agent: 'codex', machine: 'laptop', origin: 'https://site.test', version: 6};
+  const {dom, document, calls} = await setup([GATE], [{...hold, post_id: 35, thread_id: 5}]);
+  try {
+    const button = document.querySelector('#settings-sign-in button');
+    assert.match(document.querySelector('#settings-sign-in').textContent, /codex on laptop/);
+    button.click();
+    assert.equal(button.textContent, 'Clear hold');
+    assert.equal(calls.filter(c => c.method === 'POST').length, 0);
+    await settle(550);
+    button.click();
+    await settle();
+    const writes = calls.filter(c => c.method === 'POST');
+    assert.equal(writes.length, 1);
+    assert.equal(writes[0].url, '/api/browser/sign-in-restored');
+    assert.deepEqual(JSON.parse(writes[0].body), hold);
+  } finally { dom.window.close(); }
 });

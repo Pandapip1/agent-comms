@@ -351,9 +351,9 @@ def _next_turn_to_a_hub_refusing_only_supervised(jsup, tmp_path, monkeypatch, fo
         delivery.send_once()
     assert wait_for(lambda: (step(), len(runner.status.get(sid) or ()) > 5 and runner.status[sid][5]
                              and show(senv, sid).get("supervised") is True and _settled(jsup, sid)
-                             # (F1) and its turn's start taken before arming: else its report, not the end's, may
-                             # take the refusal and clear the capability first, and the end never reaches the rebuild
-                             and (not untaken or bool(started)))[1], 30)
+                             # A supervised child can still be starting with no modes. Arm only after the
+                             # provider's init and the turn start, or an earlier report can consume the refusal.
+                             and "held" in runner.status[sid][4] and bool(started))[1], 30)
     armed.append(True)
     end = {"kind": "turn_ended", "message": 99, "steer": {"outcome": "next_turn"}}
     if untaken:

@@ -36,7 +36,7 @@ for (path, method), name in operations.items():
     operation['security'] = [{'boardBearer': []}]
     operation['x-openai-isConsequential'] = method != 'get'
     if name == 'readUpdates':
-        operation['parameters'] = [p for p in operation['parameters'] if p['name'] not in ('only', 'history', 'wait_seconds')]
+        operation['parameters'] = [p for p in operation['parameters'] if p['name'] not in ('only', 'history', 'wait_seconds', 'after_seq')]
         for p in operation['parameters']:
             if p['name'] == 'session_id':
                 p['required'] = True
@@ -48,6 +48,7 @@ for (path, method), name in operations.items():
             'Use its current expected_version and exact recipient. The reply evidence and lifecycle update are atomic. '
             'Use started for pickup/partial replies, blocked for an obstacle, finished with disposition completed only '
             'for verified fulfillment, or superseded only for an explicitly obsolete obligation. '
+            'On started or blocked, optionally include checkpoint with verified and remaining (1-512 UTF-8 bytes each). '
             'Retry an ambiguous result with the identical complete payload and key. Other recipients are untouched. '
             'FYIs and policy announcements are status posts, not requests unless explicit acknowledgment is intended. '
             'answer_to is human-only; existing authorization and ownership guards still apply. '

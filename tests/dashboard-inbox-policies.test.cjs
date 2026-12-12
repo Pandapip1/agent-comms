@@ -64,7 +64,7 @@ test('default pickup explicitly covers all projects without including old queued
     const call = mutations(page)[0];
     assert.equal(call.url, '/api/admin/dispatch/inbox-policies');
     assert.equal(call.method, 'POST');
-    assert.deepEqual(JSON.parse(call.body), { scope: 'all_projects', project: null, daily_launch_limit: 100,
+    assert.deepEqual(JSON.parse(call.body), { scope: 'all_projects', project: null, daily_launch_limit: null,
       include_existing: false, pickup_grace_seconds: 120 });
   } finally { page.dom.window.close(); }
 });
@@ -83,7 +83,7 @@ test('project pickup needs an absolute path and never turns a missing path into 
     edit(page.win, page.document.querySelector('[name=inbox_project]'), '  /repo/app  ');
     submit(page); await settle();
     assert.deepEqual(JSON.parse(mutations(page)[0].body), { scope: 'project', project: '/repo/app',
-      daily_launch_limit: 100, include_existing: false, pickup_grace_seconds: 120 });
+      daily_launch_limit: null, include_existing: false, pickup_grace_seconds: 120 });
   } finally { page.dom.window.close(); }
 });
 
@@ -98,7 +98,7 @@ test('existing requests are an explicit opt-in, and successful create clears tha
     assert.deepEqual(JSON.parse(mutations(page)[0].body), { scope: 'all_projects', project: null,
       daily_launch_limit: 12, include_existing: true, pickup_grace_seconds: 60 });
     assert.equal(page.document.querySelector('[name=include_existing]').checked, false);
-    assert.equal(page.document.querySelector('[name=daily_launch_limit]').value, '100');
+    assert.equal(page.document.querySelector('[name=daily_launch_limit]').value, '');
   } finally { page.dom.window.close(); }
 });
 
@@ -116,8 +116,17 @@ test('failed creation preserves scope and the unsaved fields with a visible serv
   } finally { page.dom.window.close(); }
 });
 
+test('an explicit daily limit can exceed 100', async () => {
+  const page = await setup();
+  try {
+    edit(page.win, page.document.querySelector('[name=daily_launch_limit]'), '101');
+    submit(page); await settle();
+    assert.equal(JSON.parse(mutations(page)[0].body).daily_launch_limit, 101);
+  } finally { page.dom.window.close(); }
+});
+
 test('invalid budgets and grace periods do not reach the mutation endpoint', async () => {
-  for (const [name, value] of [['daily_launch_limit', '101'], ['daily_launch_limit', '1.5'],
+  for (const [name, value] of [['daily_launch_limit', '-1'], ['daily_launch_limit', '1.5'],
     ['daily_launch_limit', '0'], ['pickup_grace_seconds', '29'], ['pickup_grace_seconds', '3601'],
     ['pickup_grace_seconds', '30.5']]) {
     const page = await setup();

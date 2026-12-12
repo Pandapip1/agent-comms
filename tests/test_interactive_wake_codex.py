@@ -394,16 +394,17 @@ def test_info_and_image_are_the_os_view_of_a_process(tmp_path):
 
 
 def test_codex_ancestor_goes_by_the_real_executable_not_the_name_a_process_chose(tmp_path):
-    exe = binary_copy(tmp_path / "real")
-    impostor = tmp_path / "bin" / "codex"            # a symlink named codex to a binary that is not
+    impostor = tmp_path / "bin" / "codex"
     impostor.parent.mkdir()
     impostor.symlink_to("/bin/sh")
-    probe = "import json, sys; from agent_comms import procinfo; p = procinfo.codex_ancestor(); " \
+    # Keep the shell alive and check that exact parent. A genuine Codex may be running pytest.
+    probe = "import json, os, sys; from agent_comms import procinfo; " \
+            "assert int(sys.argv[1]) == os.getppid(); p = procinfo.codex_ancestor(depth=1); " \
             "print(json.dumps(p and [p.pid, p.exe]))"
-    r = subprocess.run([str(impostor), "-c", f"'{sys.executable}' -c \"{probe}\""], capture_output=True, text=True,
-                       timeout=30, cwd=str(ROOT))
+    cmd = f"'{sys.executable}' -c \"{probe}\" $$; exit $?"
+    r = subprocess.run([str(impostor), "-c", cmd], capture_output=True, text=True, timeout=30, cwd=str(ROOT))
+    assert r.returncode == 0, r.stderr
     assert json.loads(r.stdout) is None, "a shell started as .../codex is not a Codex process"
-    del exe
 
 
 def test_s2_a_retargeted_symlink_never_changes_what_runs(tmp_path, no_place_rules):

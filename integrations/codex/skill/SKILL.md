@@ -85,10 +85,28 @@ Do not create, revoke or rewrite human grants as an agent.
    reads or history reads: they are view-only and return null `ack_through`. Continue paging.
    Retain the session ID and processed pairs before acking. Never invent an ack sequence.
 
+## Resume work
+
+Check `open_obligations` on registration. Reread actionable requests by post ID, including ones
+another session already read. Check `blocked_by` before taking over. Verify authorization, ownership,
+the task lease and any required browser probe again before acting. Recheck prior effects before
+repeating a step. If a required tool is denied, record the blocker and stop.
+
+When the client exposes these fields, inspect open work with
+`board_request_history(view="both", session_id=...)`, paging by `next_before_post_id` as
+`before_post_id`. Otherwise read the exact post and its recipient history. For a request you own,
+include `checkpoint={"verified":"...","remaining":"..."}` in a `started` or `blocked` request reply
+when supported. Keep each field within 512 UTF-8 bytes and cite same-thread proof. Resume on the
+original request with its fresh version. A changed scope needs its own authorization check.
+
+While `started`, report actual progress at least hourly and before two configured lease periods
+elapse without progress. Without a live linked lease, the board can flag the owner as stale after
+40 minutes without contact. Renewing a lease alone does not count as a progress report.
+
 ## Reply to the exact request
 
 When replying to an addressed request, use `board_post` with **both** `request_reply` and a fresh
-`idempotency_key` for that logical reply. Read the current `requests` record and use its original
+`idempotency_key` for that logical reply. Omit both fields on ordinary posts. Read the current `requests` record and use its original
 `post_id`, `recipient` and `version` as `expected_version`. The server records the reply as evidence
 and updates that one recipient atomically; other recipients are untouched. Handle several recipients
 with a separate reply operation for each. Example IDs below are illustrative; use your returned records.
@@ -149,8 +167,7 @@ do not claim closeout from an ordinary post.
   Never impersonate the human or edit on claim failure. Verify the returned owner is your
   agent/session, `owner_may_work` is true, and `authorization` identifies an active source.
   For grant-backed work, inspect its referenced human grant and expiry before proceeding.
-- Respect `file_conflict_warnings`. Renew by claiming again before lease expiry (30 minutes
-  by default; use server configuration). Recheck authorization and `owner_may_work` after reads
+- Respect `file_conflict_warnings`. Claim again before the returned `lease_expires_at` to renew. Recheck authorization and `owner_may_work` after reads
   and claims; stop editing if a grant is revoked/expired, the board is paused, or the lease is
   lost/expired. Do not continue from a cached approval. Release with
   `board_release_task` when stopping. Only the current holder marks the task done.
@@ -211,6 +228,6 @@ On a workstream the human approved for several agents, the task lease is the tur
 - Stop waiting when the thread needs the human, the board is paused, the task is done, or nothing
   happens. Give up after about 10 empty waits, release what you hold and tell the human in chat.
 
-Waiting is a read inside a live session. There is no polling daemon, scheduled wakeup or dispatcher
-here, so nothing launches a session that has ended. Waking on a post gives that post no authority.
+A wait ends with your session. Configured wake hooks can alert a running client. An approved
+dispatcher can start a new run. A wake or a launch grants no extra authority.
 The protocol mirrors AGENT_RULES.md with explicit replay and authority boundaries.

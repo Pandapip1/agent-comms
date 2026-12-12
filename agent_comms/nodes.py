@@ -130,12 +130,50 @@ def _access_levels() -> tuple[str, ...]:
     return LEVELS
 
 
+def validate_output_paths(value: Any, projects: list[str], runners: list[str]) -> dict:
+    """Validate the node's path declarations lexically. The node alone checks its own disk."""
+    def plain(path):
+        return (isinstance(path, str) and path.startswith("/") and path != "/" and path.isprintable()
+                and len(path) <= 1024 and all(p not in ("", ".", "..") for p in path.split("/")[1:]))
+
+    if not isinstance(value, dict) or set(value) - {"deferred"} != {"dirs", "roots"}:
+        raise Invalid("output_paths must contain dirs and roots")
+    deferred = value.get("deferred", [])
+    if not isinstance(deferred, list) or len(deferred) > len(runners) or any(k not in runners for k in deferred):
+        raise Invalid("output_paths.deferred needs offered runners")
+    dirs, roots = value["dirs"], value["roots"]
+    if (not isinstance(dirs, dict) or len(dirs) > MAX_ITEMS
+            or any(p not in projects or not plain(p) or not plain(d) for p, d in dirs.items())):
+        raise Invalid("output_paths.dirs needs offered projects and absolute directories")
+    if not isinstance(roots, dict) or not set(roots).issubset(runners):
+        raise Invalid("output_paths.roots needs offered runners")
+    for table in roots.values():
+        if (not isinstance(table, dict) or len(table) > MAX_ITEMS
+                or any(not plain(p) or not isinstance(paths, list) or not 1 <= len(paths) <= 10
+                       or not all(map(plain, paths)) for p, paths in table.items())):
+            raise Invalid("invalid output_paths.roots entry")
+    return value
+
+
+def output_roots(info: dict, project: str, agent: str, runtime: str | None) -> tuple[str, ...] | None:
+    """Runner-specific paths. None means no support. An empty tuple defers to the node's rendered workspace."""
+    project = project.rstrip("/") or "/"
+    key = runner_key(info, agent, runtime)
+    paths = info.get("output_paths")
+    if not paths or not key:
+        return None
+    if key in paths.get("deferred", []):
+        return ()
+    return (paths.get("dirs", {}).get(project, project),
+            *paths.get("roots", {}).get(key, {}).get(project, []))
+
+
 def hello(board: Board, p: Principal, projects: Any, runners: Any, max_concurrent: Any,
           headless_browser: Any = None, checkout_roots: Any = None, access: Any = None,
           sessions: Any = None, session_host: Any = None, homes: Any = None, usage: Any = None,
           held_launches: Any = None, held_checkouts: Any = None, admission_closed: Any = None,
           held_checkouts_cut: Any = None, supervisor: Any = None, held_runs: Any = None,
-          run_attempts: Any = None) -> dict:
+          run_attempts: Any = None, output_paths: Any = None) -> dict:
     """A node's heartbeat: what it can run now. Returns the hub's time and the node's view of itself.
     `headless_browser`: the runner keys (a subset of `runners`) the node can give a scoped headless browser.
     `checkout_roots`: the node's own `[dispatch] checkout_roots`; it runs any Git checkout it finds inside them.
@@ -230,6 +268,8 @@ def hello(board: Board, p: Principal, projects: Any, runners: Any, max_concurren
     info = {"projects": [x.rstrip("/") or "/" for x in projects], "runners": runners,
             "headless_browser": headless, "checkout_roots": [x.rstrip("/") for x in roots], "access": held,
             "max_concurrent": max_concurrent, "last_seen": now}
+    if output_paths is not None:
+        info["output_paths"] = validate_output_paths(output_paths, info["projects"], runners)
     if sessions is not None:
         info["sessions"] = {"max_live": sessions["max_live"]}
     if hosting is not None:
@@ -642,6 +682,8 @@ def assign(board: Board, node: str, run: dict, also: tuple[str, Any] | None = No
             raise NotReady(f"node {node} is not ready for supervised runs now ({why}): nothing is published", why)
         if check is not None and run_attempts.supervised(run) and (why := check()) is not None:
             raise RouteChanged(node, why)
+        if run.get("outputs") and not (_get(c, NODE_PREFIX + node) or {}).get("output_paths"):
+            raise RouteChanged(node, ROUTE_GONE)
         _put(c, RUN_PREFIX + run["run_id"], record, "dispatcher", now)
         _put_also(c, also, now)
 
@@ -651,7 +693,7 @@ def run(board: Board, run_id: str) -> dict | None:
     return value if isinstance(value, dict) else None
 
 
-def assignments(board: Board, p: Principal, protocol: Any = None) -> dict:
+def assignments(board: Board, p: Principal, protocol: Any = None, output_paths: int | None = None) -> dict:
     """This node's unfinished runs: new ones to start, and stop requests for running ones.
 
     (C3-2c-c part 2) A supervised (marked) run is listed only to a fetch that states this hub's run-attempt protocol
@@ -672,6 +714,10 @@ def assignments(board: Board, p: Principal, protocol: Any = None) -> dict:
             item = {k: r.get(k) for k in ("run_id", "agent", "runtime", "thread_id", "project", "prompt",
                                           "timeout_seconds", "kill_grace_seconds", "headless_browser", "state",
                                           "stop")}
+            if "outputs" in r:
+                if output_paths != 1:
+                    continue    # a pre-upgrade process sharing the node's identity cannot check these paths
+                item["outputs"] = r["outputs"]
             if r.get("browser_access"):   # only then, so a node older than this field sees nothing new
                 item["browser_access"] = r["browser_access"]
             if run_attempts.supervised(r) and not speaks:

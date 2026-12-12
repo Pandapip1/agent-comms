@@ -251,8 +251,9 @@ def prune(board):
 
 
 def _event(board, p, sid, project, origin, action, evidence):
-    board.conn.execute('INSERT INTO browser_events(project,origin,session_id,actor,action,evidence,created_at) VALUES (?,?,?,?,?,?,?)',
+    event = board.conn.execute('INSERT INTO browser_events(project,origin,session_id,actor,action,evidence,created_at) VALUES (?,?,?,?,?,?,?)',
                        (project, origin, sid, p.name, action, evidence, board.now()))
+    return event.lastrowid
 
 
 def _request(board, p, sid, post_id, recipient):
@@ -327,17 +328,21 @@ def requirement(board, post_id, recipient):
                               (post_id, recipient)).fetchone()
 
 
-def signed_in_run_origins(board, session):
-    """The origins a dispatched run was launched to use a signed-in browser for (access.py), else []."""
+def _dispatch_run(board, session):
     if not session['dispatch_run_id']:
-        return []
+        return {}
     row = board.conn.execute('SELECT value FROM board_state WHERE key=?',
                              ('dispatch.run.' + session['dispatch_run_id'],)).fetchone()
     try:
         run = json.loads(row['value']) if row else None
     except (TypeError, ValueError):
         run = None
-    held = run.get('browser_access') if isinstance(run, dict) else None
+    return run if isinstance(run, dict) else {}
+
+
+def signed_in_run_origins(board, session):
+    """The origins a dispatched run was launched to use a signed-in browser for (access.py), else []."""
+    held = _dispatch_run(board, session).get('browser_access')
     return [o for o in held if isinstance(o, str)] if isinstance(held, list) else []
 
 
@@ -384,6 +389,17 @@ def begin_probe(board, p, session_id, target_url, context):
     return {'attempt_id': attempt, 'expires_at': now+PROBE_TTL, 'permission_granted_by_board': False}
 
 
+def _fresh_attempt(board, session, url, ctx, gate, attempt_id, now):
+    attempt = board.conn.execute('SELECT * FROM browser_probe_attempts WHERE session_id=? AND target_url=?',
+                                 (session['id'], attempt_key(url))).fetchone()
+    if (not attempt or attempt['attempt_id'] != attempt_id or gate['denied']
+            or attempt['permission_epoch'] != gate['epoch'] or attempt['worktree'] != session['worktree']
+            or attempt['execution_key'] != _key(session) or attempt['project'] != session['project']
+            or json.loads(attempt['context']) != ctx or not now - PROBE_TTL < attempt['started_at'] <= now):
+        raise Conflict('probe attempt superseded, expired or context changed; begin a new authorized probe')
+    return attempt
+
+
 def report_probe(board, p, session_id, target_url, context, evidence, attempt_id):
     url, origin = target(target_url)
     with db.write_tx(board.conn):
@@ -393,15 +409,8 @@ def report_probe(board, p, session_id, target_url, context, evidence, attempt_id
         gate = _gate(board, s['project'], origin)
         if gate['denied']:
             raise Conflict('browser permission denied; supported human permission change must be recorded first')
-        attempt = board.conn.execute('SELECT * FROM browser_probe_attempts WHERE session_id=? AND target_url=?',
-                                     (session_id,attempt_key(url))).fetchone()
         now = board.now()
-        if (not attempt or attempt['attempt_id'] != attempt_id
-                or attempt['permission_epoch'] != gate['epoch']
-                or attempt['execution_key'] != _key(s) or attempt['project'] != s['project']
-                or attempt['worktree'] != s['worktree'] or json.loads(attempt['context']) != ctx
-                or not now-PROBE_TTL < attempt['started_at'] <= now):
-            raise Conflict('probe attempt superseded, expired or context changed; begin a new authorized probe')
+        attempt = _fresh_attempt(board, s, url, ctx, gate, attempt_id, now)
         if not isinstance(evidence, dict) or set(evidence) != {'http_status', 'rendered_url', 'rendered_identity', 'interaction', 'interaction_result'}:
             raise Invalid('probe requires HTTP status, rendered URL/identity and harmless interaction/result')
         if type(evidence['http_status']) is not int or not 200 <= evidence['http_status'] < 300:
@@ -433,9 +442,81 @@ GATE_FAILURES = ('policy_denied', 'host_permission')
 FILE_PATH_REFUSAL = re.compile(r'outside\s+(?:the\s+)?allowed\s+roots', re.IGNORECASE)
 
 
-def report_failure(board, p, session_id, target_url, context, failure, evidence):
+HOLD_PREFIX = 'browser.sign_in_hold.'
+
+
+def _hold_key(project, agent, machine, origin):
+    return HOLD_PREFIX + json.dumps([project, agent, machine, origin], separators=(',', ':'))
+
+
+def _save_hold(board, project, agent, machine, origin, session_id, post_id, thread_id, version):
+    # Store the hold separately so it survives browser event retention. The event id is
+    # monotonic even for two challenges in the same clock tick, including after a clear.
+    now = board.now()
+    hold = dict(project=project, agent=agent, machine=machine, origin=origin, session_id=session_id,
+                post_id=post_id, thread_id=thread_id, reported_at=iso(now), version=version)
+    board.conn.execute('INSERT OR REPLACE INTO board_state(key,value,updated_by,updated_at) VALUES (?,?,?,?)',
+                       (_hold_key(project, agent, machine, origin), json.dumps(hold), agent, now))
+
+
+def _hold_sign_in(board, session, url, origin, context, gate, attempt_id, version):
+    """Only a live dispatched desktop probe can suspend the route that supplied its own sign-in.
+    Machine, project, agent and originating post come from the hub. Never parse evidence or post text.
+    """
+    from .dispatch import ACTIVE
+    run = _dispatch_run(board, session)
+    if (context['kind'] != 'desktop' or run.get('status') not in ACTIVE
+            or run.get('agent') != session['agent'] or not run.get('request_ids')):
+        raise Conflict('sign_in_required needs an active dispatched desktop request')
+    _fresh_attempt(board, session, url, context, gate, attempt_id, board.now())
+    # A run can inherit its browser requirement from the original request in a recovery wrapper.
+    post_id = run['request_ids'][0]
+    post = board.conn.execute("""SELECT p.* FROM posts p JOIN threads t ON t.id=p.thread_id
+        WHERE p.id=? AND t.id=? AND t.project=? AND t.status='open'""",
+        (post_id, run['thread_id'], session['project'])).fetchone()
+    if not post or not any(r['assigned_agent'] == session['agent'] and r['state'] != 'finished'
+                           and r['assigned_session'] in (None, session['id']) for r in requests.for_post(board, post)):
+        raise Conflict('the dispatch request is no longer available to this session')
+    machine = run.get('node') or 'local'
+    _save_hold(board, session['project'], session['agent'], machine, origin, session['id'], post_id,
+               run['thread_id'], version)
+    return machine
+
+
+def sign_in_hold_count(board):
+    return board.conn.execute('SELECT COUNT(*) FROM board_state WHERE key GLOB ?', (HOLD_PREFIX + '*',)).fetchone()[0]
+
+
+def sign_in_blocker(board, project, agent, machine, origins):
+    """A temporary sign-in problem blocks just that declared browser route, never a whole site."""
+    for origin in origins:
+        item = board.conn.execute('SELECT value FROM board_state WHERE key=?',
+                                  (_hold_key(project, agent, machine, origin),)).fetchone()
+        if item:
+            held = json.loads(item['value'])
+            return (f"Sign in to the {agent} browser profile for {origin} on {machine} "
+                    f"(request #{held['post_id']}). Confirm the restored sign-in in board Settings.")
+    return None
+
+
+def restore_sign_in(board, p, session_id, project, agent, machine, origin, version):
+    """A human confirmation releases exactly one hold. No permission, ownership or request state changes."""
+    if not p.is_human:
+        raise Forbidden('only the human can confirm a restored browser sign-in')
+    with db.write_tx(board.conn):
+        board._session(p, session_id)
+        if type(version) is not int or not 0 < version < 2**63 or not board.conn.execute(
+                "DELETE FROM board_state WHERE key=? AND json_extract(value,'$.version')=?",
+                (_hold_key(project, agent, machine, origin), version)).rowcount:
+            raise Conflict('browser sign-in hold changed; refresh before confirming')
+        _event(board, p, session_id, project, origin, 'sign_in_restored',
+               json.dumps({'machine': machine, 'agent': agent, 'version': version}))
+    return {'status': 'fresh_probe_required', 'permission_granted_by_board': False}
+
+
+def report_failure(board, p, session_id, target_url, context, failure, evidence, attempt_id=None):
     url, origin = target(target_url)
-    if failure not in ('policy_denied', 'disconnected', 'unreachable', 'browser_missing', 'host_permission', 'render_failed', 'interaction_failed'):
+    if failure not in ('policy_denied', 'disconnected', 'unreachable', 'browser_missing', 'host_permission', 'render_failed', 'interaction_failed', 'sign_in_required'):
         raise Invalid('unknown browser failure kind')
     detail = _text(evidence, 'failure evidence')
     if failure in GATE_FAILURES and FILE_PATH_REFUSAL.search(detail):
@@ -447,6 +528,9 @@ def report_failure(board, p, session_id, target_url, context, failure, evidence)
         s = board._session(p,session_id)
         ctx = _context(context, s, board, origin)
         gate = _gate(board,s['project'],origin)
+        event_id = _event(board, p, session_id, s['project'], origin, failure, detail)
+        if failure == 'sign_in_required':
+            machine = _hold_sign_in(board, s, url, origin, ctx, gate, attempt_id, event_id)
         if failure in GATE_FAILURES:
             exists = board.conn.execute('SELECT 1 FROM browser_permission_gates WHERE project=? AND origin=?',
                                         (s['project'], origin)).fetchone()
@@ -464,11 +548,16 @@ def report_failure(board, p, session_id, target_url, context, failure, evidence)
             execution_key=excluded.execution_key,context=excluded.context,status=excluded.status,evidence=excluded.evidence,expires_at=0,permission_epoch=excluded.permission_epoch''',
             (session_id,url,s['project'],s['worktree'],_key(s),json.dumps(ctx),failure,detail,board.now(),0,gate['epoch']))
         board.conn.execute('DELETE FROM browser_probe_attempts WHERE session_id=? AND target_url=?',(session_id,attempt_key(url)))
+        if failure == 'sign_in_required':
+            # Other pages in this same browser session cannot reuse a prior successful probe for this site.
+            keys = (session_id, urlsplit(url).scheme + '://' + urlsplit(url).netloc + '/')
+            board.conn.execute('''UPDATE browser_probes SET status=?, expires_at=0
+                WHERE session_id=? AND instr(target_url,?)=1''', (failure, *keys))
+            board.conn.execute('DELETE FROM browser_probe_attempts WHERE session_id=? AND instr(target_url,?)=1', keys)
         if failure in ('disconnected','browser_missing','host_permission'):
             board.conn.execute('UPDATE browser_probes SET status=?,evidence=?,expires_at=0 WHERE session_id=?',
                                (failure,detail,session_id))
             board.conn.execute('DELETE FROM browser_probe_attempts WHERE session_id=?',(session_id,))
-        _event(board,p,session_id,s['project'],origin,failure,detail)
         # Invalidate running work for this context; a denial affects every context at this origin.
         affected = board.conn.execute('''SELECT b.post_id,b.recipient,b.origin FROM browser_requirements b
             JOIN posts p ON p.id=b.post_id JOIN threads t ON t.id=p.thread_id
@@ -479,7 +568,10 @@ def report_failure(board, p, session_id, target_url, context, failure, evidence)
             row = next(r for r in requests.for_post(board,raw) if r['recipient']==req['recipient'])
             if row['state'] != 'finished' and ((failure in ('policy_denied','host_permission') and req['origin']==origin) or row['assigned_session']==session_id):
                 requests._save(board,p,session_id,row,'blocked',f'Browser {failure}: {detail}',[],row['assigned_agent'],row['assigned_session'])
-    return {'status': 'blocked', 'failure': failure, 'human_action_required': failure in ('policy_denied','host_permission')}
+    if failure == 'sign_in_required':
+        return {'status': 'blocked', 'failure': failure, 'human_action_required': True,
+                'machine': machine, 'agent': p.name, 'origin': origin}
+    return {'status': 'blocked', 'failure': failure, 'human_action_required': failure in GATE_FAILURES}
 
 
 def record_permission_change(board, p, session_id, project, origin_url, evidence, expected_epoch):
@@ -514,7 +606,10 @@ def denied_gates(board, p):
                     'created_by': g['created_by'], 'failure': ev['action'] if ev else None,
                     'recorded_by': ev['actor'] if ev else g['created_by'],
                     'recorded_at': iso(ev['created_at']) if ev else None})
-    return {'gates': out}
+    holds = [json.loads(row['value']) for row in board.conn.execute(
+        "SELECT value FROM board_state WHERE key GLOB ? ORDER BY json_extract(value,'$.version') DESC",
+        (HOLD_PREFIX + '*',))]
+    return {'gates': out, **({'sign_in_holds': holds} if holds else {})}
 
 
 def readiness(board, session_id, target_url):

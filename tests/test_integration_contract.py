@@ -61,6 +61,9 @@ def test_action_schema_advertises_atomic_request_reply_contract(env):
     assert reply['properties']['state']['enum'] == ['started', 'blocked', 'finished']
     assert 'disposition' in reply['properties']
     assert 'completion' in reply['properties']
+    assert 'checkpoint' in reply['properties']
+    params = action['paths']['/api/updates']['get']['parameters']
+    assert not {'history', 'after_seq'}.intersection(p['name'] for p in params)
     description = action['paths']['/api/posts']['post']['description']
     assert 'request_reply and idempotency_key together' in description
     assert 'identical complete payload and key' in description

@@ -527,7 +527,7 @@ def test_c3_2c_d_sol_1_the_output_check_takes_the_decisions_checkout(nenv, tmp_p
     nenv.d.config.worktrees = {str(proj): str(hub_dir)}
     nenv.d.config.nodes = {"laptop": {"projects": [str(proj)], "agents": ["grok"], "access": [access.browser(ORIGIN)]}}
     hello = lambda cap: nodes.hello(nenv.board, nenv.p["laptop"], [str(proj)], ["grok"], 2,   # noqa: E731
-                                    access={"grok": SIGNED_IN}, run_attempts=cap)
+                                    access={"grok": SIGNED_IN}, run_attempts=cap, output_paths={"dirs": {}, "roots": {}})
     hello(ready())
     nenv.d.supervised_runs = True
     allow(nenv, agents=["grok"], thread_id=tid)

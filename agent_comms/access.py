@@ -18,6 +18,7 @@ from __future__ import annotations
 from typing import Any
 
 BROWSER = "browser:"
+SUCCESSOR_SIGN_IN = "successor_sign_in_required"
 
 
 def browser(origin: str) -> str:
@@ -140,7 +141,7 @@ def handoff_refusal(board, human, post_id: int, recipient: str, to_agent: str, r
 
 
 def route_successor(board, human, post_id: int, recipient: str, to_agent: str, origins: list[str], where: str,
-                    revalidate=None, requirement=_READ) -> int:
+                    revalidate=None, requirement=_READ, machine: str | None = None) -> int:
     """Hand a signed-in browser request to another agent whose runner holds that access, the way a human repost does
     (decision_actions.execute 'repost'): a successor request in the same thread addressed to `to_agent`, carrying the
     same bound target, and the original blocked with the destination named. The successor's evidenced completion
@@ -156,6 +157,12 @@ def route_successor(board, human, post_id: int, recipient: str, to_agent: str, o
         if revalidate is not None and (why := revalidate()) is not None:
             raise HandoffDeferred(why)
         source, row, req = _eligible(board, human, sid, post_id, recipient, to_agent, requirement=requirement)
+        if machine is not None:
+            # The legacy dispatcher has no decision snapshot. Check its selected machine before committing.
+            from . import browser_readiness
+            project = board._thread_row(source['thread_id'])['project']
+            if browser_readiness.sign_in_blocker(board, project, to_agent, machine, origins):
+                raise HandoffDeferred(SUCCESSOR_SIGN_IN)
         held = ", ".join(origins)
         target = board.create_post(
             human, sid, thread_id=source['thread_id'], type='request', to=[to_agent], needs_response=True,

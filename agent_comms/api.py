@@ -54,6 +54,7 @@ class NodeHelloIn(Body):
     max_concurrent: StrictInt = 1
     headless_browser: list[str] = []
     checkout_roots: list[str] = []
+    output_paths: dict[str, Any] | None = None
     access: dict[str, list[str]] = {}
     sessions: dict[str, StrictInt] | None = None    # {"max_live": n}: the node hosts sessions (hosted.py)
     session_host: dict[str, Any] | None = None      # {"tree": 1, "runners": {key: [words]}[, "dirs": {key: dir}]}
@@ -197,6 +198,7 @@ class RequestProgressIn(Body):
     expected_version: StrictInt | None = None
     completion: dict | None = None
     recover_blocked: bool = False
+    checkpoint: dict[str, str] | None = None
     disposition: Literal['completed', 'superseded'] | None = None
 
 
@@ -597,6 +599,9 @@ def create_app(board: Board | None = None, settings: Settings | None = None, *,
             # The Sessions tab's count: hosted sessions that have not ended (hosted_lineage.py).
             from . import hosted_lineage
             out["hosted_live"] = hosted_lineage.live_count(board)
+            from . import browser_readiness
+            if holds := browser_readiness.sign_in_hold_count(board):
+                out["sign_in_hold_count"] = holds
         return out
 
     # ---------------------------------------------------------------- sessions
@@ -722,7 +727,7 @@ def create_app(board: Board | None = None, settings: Settings | None = None, *,
     @app.get("/api/updates")
     async def updates(request: Request, session_id: int | None = None, thread_id: int | None = None,
                       only: Literal["all", "addressed", "needs_response"] = "all", limit: int = 50,
-                      history: bool = False, wait_seconds: int = 0,
+                      history: bool = False, wait_seconds: int = 0, after_seq: int | None = None,
                       post_ids: list[int] | None = Query(None, description=(
                           "Read exactly these posts (1-20 ids, repeat the parameter: post_ids=1&post_ids=2) as far "
                           "as you may see them, without touching your cursor. Not combinable with the other filters.")),
@@ -730,7 +735,7 @@ def create_app(board: Board | None = None, settings: Settings | None = None, *,
         # async: wait_seconds > 0 long-polls without holding a worker thread (see Board.read_updates_async)
         s = await run_in_threadpool(sid, p, request, session_id)
         return await board.read_updates_async(p, s, thread_id=thread_id, only=only, limit=limit, history=history,
-                                              wait_seconds=wait_seconds, post_ids=post_ids)
+                                              wait_seconds=wait_seconds, post_ids=post_ids, after_seq=after_seq)
 
     @app.post("/api/updates/ack")
     def ack(body: AckIn, request: Request, p: Principal = P):
@@ -919,13 +924,14 @@ def create_app(board: Board | None = None, settings: Settings | None = None, *,
                            session_host=body.session_host, homes=body.homes, usage=body.usage,
                            held_launches=body.held_launches, held_checkouts=body.held_checkouts,
                            admission_closed=body.admission_closed, held_checkouts_cut=body.held_checkouts_cut,
-                           supervisor=body.supervisor, held_runs=body.held_runs, run_attempts=body.run_attempts)
+                           supervisor=body.supervisor, held_runs=body.held_runs, run_attempts=body.run_attempts,
+                           output_paths=body.output_paths)
 
     @app.get("/api/nodes/assignments")
-    def node_assignments(p: Principal = P, run_attempts: int | None = None):
+    def node_assignments(p: Principal = P, run_attempts: int | None = None, output_paths: int | None = None):
         from . import nodes
         # (C3-2c-c part 2) the run-attempt protocol the fetch states (`?run_attempts=`): only then a marked run
-        return nodes.assignments(board, p, protocol=run_attempts)
+        return nodes.assignments(board, p, protocol=run_attempts, output_paths=output_paths)
 
     @app.post("/api/nodes/runs/{run_id}")
     def node_report(run_id: str, body: NodeReportIn, p: Principal = P):

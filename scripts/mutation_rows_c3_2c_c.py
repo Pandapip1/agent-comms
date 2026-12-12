@@ -256,9 +256,9 @@ ROWS = [
     ('HN12', "C3-2c-c-2 the fetch must state exactly this hub's protocol",
      '    speaks = type(protocol) is int and protocol == RUN_ATTEMPTS_VERSION', '    speaks = protocol is not None'),
     ('HA12', 'C3-2c-c-2 the route passes the fetch protocol',
-     '        return nodes.assignments(board, p, protocol=run_attempts)', '        return nodes.assignments(board, p)'),
+     'protocol=run_attempts, output_paths=output_paths)', 'output_paths=output_paths)'),
     ('HA12', 'C3-2c-c-2 the route passes the capability',
-     'held_runs=body.held_runs, run_attempts=body.run_attempts)', 'held_runs=body.held_runs)'),
+     'held_runs=body.held_runs, run_attempts=body.run_attempts,', 'held_runs=body.held_runs,'),
     # Part 1 and 2: the node
     ('N12', 'C3-2c-c-2 the node admits new attempts only with its key',
      '        self.run_admit = config.runs.supervisor is True', '        self.run_admit = True'),
@@ -269,8 +269,8 @@ ROWS = [
     ('N12', 'C3-2c-c-2 a node with run supervision states the protocol on its fetches',
      # (re-anchored: Sol's review of fb13118, finding 3)
      '        if self.run_sup is None and not self.hub_marked:\n            self.hub_speaks = False\n'
-     '            return self._call("GET", "/api/nodes/assignments")',
-     '        if True:\n            self.hub_speaks = False\n            return self._call("GET", "/api/nodes/assignments")'),
+     '            return self._call("GET", "/api/nodes/assignments", params={"output_paths": 1})',
+     '        if True:\n            self.hub_speaks = False\n            return self._call("GET", "/api/nodes/assignments", params={"output_paths": 1})'),
     ('N12', 'C3-2c-c-2 the capability is said only with the key on',
      '        if self.run_admit and self.run_sup is not None and not self._run_attempts_refused:',
      '        if self.run_sup is not None and not self._run_attempts_refused:'),
@@ -491,7 +491,7 @@ ROWS = [
      'revalidate=self._handoff_check(item, agent, project, origins, row, to_agent, route, now, decision),',
      'revalidate=None,'),
     ('DS13', 'C3-2c-d a handoff deferral is caught as one',     # (re-anchored: Sol e21d9c4 1)
-     '        except access.HandoffDeferred as e:', '        except ZeroDivisionError as e:'),
+     '\n        except access.HandoffDeferred as e:', '\n        except ZeroDivisionError as e:'),
     ('DS13', 'C3-2c-d a deferred handoff ends the item\'s pass',     # (re-anchored: Sol fc91a63 5)
      '            if routed == DEFERRED:\n                changed = True', '            if False:\n                changed = True'),
     ('DS13', "C3-2c-d the handoff's original request must be unchanged",
@@ -538,7 +538,7 @@ ROWS = [
     ('DS13', 'Sol fc91a63 5 a publication refused for readiness says its node\'s reason',
      '                    elif e.why is not None:', '                    elif False:'),
     ('DS13', 'Sol fc91a63 5 a deferred handoff keeps its typed reason',     # (re-anchored: Sol e21d9c4 1)
-     '            item["deferred"] = {"reason": e.why, "node": None}', '            pass'),
+     '\n            item["deferred"] = {"reason": e.why, "node": None}', '\n            pass'),
     ('DS13', 'Sol fc91a63 5 a deferred handoff is saved in its pass',
      '                changed = True  # (its typed reason, `deferred`, kept from this pass on)', '                pass'),
     ('DS13', "Sol fc91a63 the handoff's origins must be unchanged",     # (re-anchored: structure P, the whole set)
@@ -762,8 +762,8 @@ ROWS = [
     ('DS13', 'Follow-up 157 a full ready holder waits for room before an unready one',
      '            if route is None and full:\n                break', '            if False:\n                break'),
     ('DS13', 'Follow-up 157 an unready successor wait is said',
-     'SAID_WAITS = (SUCCESSOR_FULL, HANDOFF_CHECK_FAILED, SUCCESSOR_UNREADY)',
-     'SAID_WAITS = (SUCCESSOR_FULL, HANDOFF_CHECK_FAILED)'),
+     'SAID_WAITS = (SUCCESSOR_FULL, HANDOFF_CHECK_FAILED, SUCCESSOR_UNREADY, SUCCESSOR_SIGN_IN)',
+     'SAID_WAITS = (SUCCESSOR_FULL, HANDOFF_CHECK_FAILED, SUCCESSOR_SIGN_IN)'),
     ('DS13', 'Follow-up 157 the unready successor wait names its node',
      '                        item["deferred"] = {"reason": decision.wait, "node": decision.node}',
      '                        item["deferred"] = {"reason": decision.wait, "node": None}'),

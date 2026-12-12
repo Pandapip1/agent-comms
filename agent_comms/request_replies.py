@@ -12,7 +12,7 @@ def validate(value, key):
     if not isinstance(key, str) or not key.strip() or key != key.strip() or len(key) > 128:
         raise Invalid('request_reply requires a bounded nonempty idempotency_key')
     required = {'post_id', 'recipient', 'expected_version', 'state', 'reason'}
-    if not isinstance(value, dict) or not required <= set(value) or set(value) - required - {'disposition', 'completion'}:
+    if not isinstance(value, dict) or not required <= set(value) or set(value) - required - {'disposition', 'completion', 'checkpoint'}:
         raise Invalid('request_reply requires exact source, recipient, version, state and reason')
     if type(value['post_id']) is not int or value['post_id'] <= 0:
         raise Invalid('reply source must be a positive integer')
@@ -29,6 +29,8 @@ def validate(value, key):
         raise Invalid('only finished replies carry a disposition')
     if 'completion' in value and not isinstance(value['completion'], dict):
         raise Invalid('completion must be the managed completion object')
+    if 'checkpoint' in value and not isinstance(value['checkpoint'], dict):
+        raise Invalid('checkpoint must contain verified and remaining')
     return dict(value)
 
 
@@ -141,7 +143,8 @@ def create(board, p, session_id, request_reply, idempotency_key, post_fields, *,
         post = board.create_post(p, session_id, **fields, _in_transaction=True)
         result = requests.progress(board, p, session_id, source['id'], reply['recipient'], reply['state'],
             reason=reply['reason'], evidence_post_ids=[post['id']], expected_version=reply['expected_version'],
-            completion=reply.get('completion'), terminal_disposition=reply.get('disposition'), _in_transaction=True)
+            completion=reply.get('completion'), checkpoint=reply.get('checkpoint'),
+            terminal_disposition=reply.get('disposition'), _in_transaction=True)
         metadata = {'post_id': source['id'], 'recipient': reply['recipient'], 'state': result['state'],
                     'version': result['version'], 'expected_version': reply['expected_version'], 'disposition': result.get('disposition')}
         board.conn.execute('INSERT INTO request_reply_operations(actor,session_id,idempotency_key,payload_hash,reply_post_id,result,created_at) VALUES (?,?,?,?,?,?,?)',

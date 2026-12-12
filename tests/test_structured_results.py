@@ -690,9 +690,19 @@ def golden_other_version():
     return golden_schema_free.OTHER_VERSION
 
 
+def _with_output_paths(recording):
+    """Keep the historical recordings intact. The only new wire field in these scenarios
+    is the hello's exact mapping of all three offered projects to the fixture's checkout."""
+    for path, body in recording["node_bodies"]:
+        if path == "/api/nodes/hello":
+            assert "output_paths" not in body
+            body["output_paths"] = {"dirs": {p: "<tmp>/checkout" for p in body["projects"]}, "roots": {}}
+    return recording
+
+
 def _main_fixture():
     from pathlib import Path
-    return json.loads((Path(__file__).parent / "fixtures" / "schema_free_main.json").read_text())
+    return _with_output_paths(json.loads((Path(__file__).parent / "fixtures" / "schema_free_main.json").read_text()))
 
 
 def _same(ours, main):
@@ -801,7 +811,7 @@ def test_step2s_named_changes_are_each_there_and_are_only_what_k_names(tmp_path)
 
 
 def _main_330():
-    return json.loads((Path(__file__).parent / "fixtures" / "schema_free_main_330.json").read_text())
+    return _with_output_paths(json.loads((Path(__file__).parent / "fixtures" / "schema_free_main_330.json").read_text()))
 
 
 def test_with_the_enabled_version_and_no_steer_every_value_mains_has_is_byte_identical(tmp_path):

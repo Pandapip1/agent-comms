@@ -93,6 +93,11 @@ def main(argv: list[str] | None = None) -> None:
     ap.add_argument("--json", action="store_true", help="print raw JSON")
     sub = ap.add_subparsers(dest="cmd", required=True)
 
+    s = sub.add_parser("doctor", help="read-only setup checks for this machine and the board it connects to")
+    s.add_argument("--agent", help="check live settings with this agent's identity (GET /api/whoami only). "
+                                   "Without it the endpoint check is anonymous and live settings are unknown")
+    s.add_argument("--project", help="check this project instead of all explicit worktree mappings")
+    s.add_argument("--json", action="store_true", default=argparse.SUPPRESS, help="print checks as JSON")
     s = sub.add_parser("serve", help="run HTTP API + dashboard + MCP (streamable HTTP at /mcp)")
     s.add_argument("--port", type=int)
     s = sub.add_parser("gateway", help="run the agent gateway on localhost (default port 8790) for other machines and "
@@ -1092,6 +1097,13 @@ def _dispatch_cmd(a, out, board: Board, p) -> None:
 
 
 def _run(a, out) -> None:
+    if a.cmd == "doctor":
+        from . import doctor
+        report = doctor.check(a.agent, a.project)
+        out(report, doctor.format_report(report))
+        if report["exit_code"]:
+            raise SystemExit(report["exit_code"])
+        return
     if a.cmd == "serve":
         from .api import serve
         return serve(port=a.port)

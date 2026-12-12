@@ -1751,6 +1751,10 @@ class Board:
             d["attention_resolution"] = resolution
         from .requests import for_post
         d["requests"] = for_post(self, r)
+        if d["requests"]:
+            from . import request_status
+            for row in d["requests"]:
+                request_status.annotate(self, row)
         if p.is_human:
             from .approval_owners import delivery
             d["approval_delivery"] = delivery(self, r)
@@ -1834,7 +1838,8 @@ class Board:
 
     def read_updates(self, p: Principal, session_id: int, *, ack_through: int | None = None,
                      thread_id: int | None = None, only: str = "all", limit: int = 50,
-                     history: bool = False, wait_seconds: int = 0, post_ids: list[int] | None = None) -> dict:
+                     history: bool = False, wait_seconds: int = 0, post_ids: list[int] | None = None,
+                     after_seq: int | None = None) -> dict:
         """Unread posts for this agent. Idempotent: the cursor moves ONLY when ack_through is given.
 
         Call pattern: read -> handle -> read(ack_through=<previous ack_through>) ...
@@ -1850,10 +1855,12 @@ class Board:
 
         post_ids (1..MAX_READ_POST_IDS ids) reads exactly those posts instead (see read_posts).
         """
+        if after_seq is not None and post_ids is not None:
+            raise Invalid("after_seq requires history and cannot be combined with post_ids")
         if post_ids is not None:
             return self.read_posts(p, session_id, post_ids, ack_through=ack_through, thread_id=thread_id, only=only,
                                    history=history, wait_seconds=wait_seconds)
-        query = dict(thread_id=thread_id, only=only, limit=limit, history=history)
+        query = dict(thread_id=thread_id, only=only, limit=limit, history=history, after_seq=after_seq)
         out, w = self._wait_start(p, session_id, wait_seconds, ack_through, query)
         while w is not None:
             self.sleep(self._wait_delay(w))
@@ -1865,19 +1872,21 @@ class Board:
     async def read_updates_async(self, p: Principal, session_id: int, *, ack_through: int | None = None,
                                  thread_id: int | None = None, only: str = "all", limit: int = 50,
                                  history: bool = False, wait_seconds: int = 0,
-                                 post_ids: list[int] | None = None) -> dict:
+                                 post_ids: list[int] | None = None, after_seq: int | None = None) -> dict:
         """read_updates for servers: identical semantics (including the liveness contract), but a wait never
         holds a worker thread or the event loop. Each poll runs briefly in a thread (sqlite is blocking); the
         gap between polls is anyio.sleep."""
         import anyio
         from anyio import to_thread
 
+        if after_seq is not None and post_ids is not None:
+            raise Invalid("after_seq requires history and cannot be combined with post_ids")
         if post_ids is not None:
             return await to_thread.run_sync(lambda: self.read_posts(
                 p, session_id, post_ids, ack_through=ack_through, thread_id=thread_id, only=only, history=history,
                 wait_seconds=wait_seconds))
 
-        query = dict(thread_id=thread_id, only=only, limit=limit, history=history)
+        query = dict(thread_id=thread_id, only=only, limit=limit, history=history, after_seq=after_seq)
         out, w = await to_thread.run_sync(lambda: self._wait_start(p, session_id, wait_seconds, ack_through, query))
         while w is not None:
             await anyio.sleep(self._wait_delay(w))
@@ -1957,13 +1966,16 @@ class Board:
         return None
 
     def _read_updates_once(self, p: Principal, session_id: int, *, ack_through: int | None, touch: bool,
-                           thread_id: int | None, only: str, limit: int, history: bool) -> dict:
+                           thread_id: int | None, only: str, limit: int, history: bool,
+                           after_seq: int | None = None) -> dict:
         s = self._session(p, session_id, touch=touch)
         if only not in ("all", "addressed", "needs_response"):
             raise Invalid("only must be all | addressed | needs_response")
         limit = max(1, min(int(limit), 200))
         if history and thread_id is None:
             raise Invalid("history=true needs thread_id")
+        if after_seq is not None and (not history or type(after_seq) is not int or not 0 <= after_seq < 2**63):
+            raise Invalid("after_seq requires history=true and a non-negative 64-bit sequence")
         view_only = history or only != "all"
         if view_only and ack_through is not None:
             raise Invalid("filtered and history views cannot acknowledge posts; use an unfiltered unread read")
@@ -1974,7 +1986,8 @@ class Board:
         where = [self.VISIBLE, self._scope_sql(p)]
         args: dict[str, Any] = {"project": s["project"], "sid": session_id, "lim": limit + 1, **self._vis(p)}
         if history:
-            where.append("1=1")
+            where.append("p.seq > :after_seq")
+            args["after_seq"] = after_seq or 0
         else:
             where.append("p.seq > COALESCE(c.last_seq, 0)")
             if p.is_human:  # the human's CLI/dashboard sessions are one person; never echo their own posts
@@ -2029,6 +2042,8 @@ class Board:
             "configuration": self.configuration_status(p),
             "authorization_grants": self.list_grants(p, s["project"]),
         }
+        if history:
+            out["last_seq"] = posts[-1]["seq"] if posts else after_seq or 0
         if acked is not None:
             out["acked_through"] = acked
         return out

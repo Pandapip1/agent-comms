@@ -113,7 +113,7 @@ def test_c3_2c_c_2_key_off_the_node_sends_mains_requests_and_the_hub_keeps_mains
     hello = [kw for m, p, kw in rec.sent if p == "/api/nodes/hello"]
     fetches = [kw for m, p, kw in rec.sent if p == "/api/nodes/assignments"]
     assert hello and all("run_attempts" not in kw["json"] for kw in hello)
-    assert fetches and all(kw == {} for kw in fetches), "main's fetch: no protocol stated"
+    assert fetches and all(kw == {"params": {"output_paths": 1}} for kw in fetches), "no run-attempt protocol"
     d = nenv.d._get(nenv.d.RUN_PREFIX + rid)
     assert not {"supervised", "attempt", "refused_before_go"} & set(d)
 

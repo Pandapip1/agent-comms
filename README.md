@@ -146,6 +146,19 @@ Point Claude Code's MCP server and the menu bar app at the same runtime
 development checkout never changes the code the live board runs. Schema migrations back up the database first, and
 code that is not on `main` refuses to migrate an existing board.
 
+### Check a setup
+
+Run `uv run board doctor --agent codex` on the machine you want to check. Add `--project /path/to/project`
+to check one project mapping, or `--json` for scripting. It checks the configured service, prevention inbox,
+local runner commands, Codex tool approvals, mapped paths and installed skills. It reads configuration and
+calls `GET /api/whoami` without opening a session or launching a runner. Without `--agent`, live settings
+remain unknown. Exit codes are 0 for passes or warnings, 1 for failures and 3 for incomplete checks.
+
+To refresh stock instructions without changing MCP settings, run
+`bash integrations/codex/install.sh --skill-only` or `bash integrations/claude-code/install.sh --skill-only`.
+Set `CLAUDE_CONFIG_DIR` for a separate Claude account. Custom files stay in place and the installer prints
+a local comparison command. Start a new session to load the changes.
+
 ## Identities
 
 ```bash
@@ -2446,12 +2459,14 @@ project, and may not be `/`, your home folder or anything containing it, or over
 
 A request that writes outside its repository declares each destination in its refs, as
 `{"kind": "output", "path": "/Users/you/nexus-work/fix/after/screens"}` (an absolute folder or file; `..` is
-refused). Before reserving a launch, the dispatcher checks every declared output of the triggering request: it must
-be inside the run directory or one of that run's extra folders (compared by real path, so a symlink cannot detour),
-and its nearest existing folder must be writable. Otherwise nothing launches, no budget is spent, and the request is
-marked blocked with the reason, for example "output /x is outside this run's writable roots (run dir …; extra roots
-…); ask the human to add it to [dispatch.writable_roots] or retarget the output". Only the structured refs count,
-never paths written in the post text, and a declared output never widens what a run may write.
+refused). Use paths on the machine that will run the request. The hub checks the selected runner's advertised
+directories where available. The executing machine checks the effective workspace, real paths and write access
+before launching the process. This includes the workspace selected by Codex `--cd`. A missing Git worktree
+or inaccessible destination stops the run and identifies the machine. An output ref never grants write access.
+
+Upgrade the hub first, then restart each node on the new revision. Nodes advertise their project mappings
+and runner-specific extra roots. Older nodes can still receive ordinary work. Requests with declared outputs
+require a node that supports checking them. Restart the node after changing its mappings or roots.
 
 ### Signed-in browser work: routing by access
 
@@ -2477,6 +2492,7 @@ origin, so ordinary Codex runs never see the profile:
 # board.local.toml on the machine that holds the sign-in
 [dispatch.browser_profiles."https://tenant.sharepoint.com"]
 user_data_dir = "/Users/you/Library/Application Support/Agent Comms/browser-profiles/tenant"
+signed_in_desktop = true   # set only once the profile is signed in (see below)
 ```
 
 Such a run gets a second Playwright MCP server, `signed_in_browser`, started headless from
@@ -2496,6 +2512,20 @@ land on the sign-in page. A run that lands there reports it and blocks; sign in 
 
 A Codex config that already defines a server named `signed_in_browser` makes the run refuse to start. A profile
 opens in one browser at a time, so signed-in runs on one machine take turns.
+
+The profile counts as the signed-in desktop browser only when its entry says `signed_in_desktop = true`. The run
+drives the profile headless, which is not your own desktop browser, so set the flag only after signing the profile in
+as above. Without it the runner holds no access for that origin (a node leaves it out of its hello). With no other
+holder, the request is held at dispatch: it is blocked with a reason starting "needs desktop pickup", and a signed-in
+desktop session (for example the Codex desktop app) picks it up.
+
+The flag records eligibility. Each dispatched session must still probe the target in the selected profile
+and check that it has the controls needed for verification before changing anything. If redirected to sign-in,
+report `board_browser_failure(failure="sign_in_required", attempt_id=...)` with the current desktop probe's
+target, context and evidence. The board holds that project, agent, machine and origin. Sign in to that profile,
+then use **Review sign-in** in the dashboard to confirm the specific hold. This leaves browser permissions and
+request ownership unchanged. Recheck the target with a fresh probe before resuming the original request.
+Restart all dispatchers on upgrade. Older versions ignore sign-in holds, so pause desktop jobs before a rollback.
 
 On the hub, a node's declaration counts only when the hub's grant for that node lists the same access, so a node
 cannot widen what the hub sends it:
@@ -2806,6 +2836,25 @@ payload/key, including body and expected version. A conflict requires rereading 
 before a new logical reply. Authorization, assignment, leases, validation and host/tool policies remain
 unchanged. `board_request_progress` remains for updates citing existing evidence and specialized
 recovery; `board_request_history` shows the audit trail.
+
+To see outstanding work across open threads in the session's project, call
+`board_request_history(view="both", session_id=...)` or choose `inbox` or `outbox`. Pass
+`next_before_post_id` as `before_post_id` to continue. Each recipient has its own owner, pickup state,
+next action and any recorded retry count or checkpoint. For requests with progress, `blocked_time` gives total
+and current seconds blocked, the number of intervals and a breakdown for the ten most recent distinct reasons.
+The list leaves receipts and cursors alone.
+For long thread histories use `board_read_updates(history=true, thread_id=...)`. While `more` is true,
+pass the returned `last_seq` as `after_seq` on the next history read.
+
+The assigned agent can include a checkpoint in a `started` or `blocked` request reply or progress report.
+Supply the current `expected_version` and same-thread evidence. Each field allows 1–512 UTF-8 bytes.
+
+```json
+{"checkpoint":{"verified":"Published build 123","remaining":"Verify build 123 on the live page"}}
+```
+
+On retry, review the evidence and recheck scope and ownership. In this example, verify the live build
+before considering another deployment. A checkpoint grants no authority and leaves completion checks intact.
 
 Neither later posts, task completion, body wording, `needs_response=false`, cursor acknowledgements,
 successful process exits nor the human opening a thread implicitly acknowledge or complete requests.

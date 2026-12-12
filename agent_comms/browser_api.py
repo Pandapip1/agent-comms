@@ -24,11 +24,21 @@ class Probe(Input):
 class Failure(Input):
     context: dict
     failure: str
+    attempt_id: str | None = None
     evidence: str
 
 
 class Reconnect(Input):
     context: dict
+
+
+class SignInRestored(BaseModel):
+    model_config = ConfigDict(extra='forbid')
+    project: str
+    agent: str
+    machine: str
+    origin: str
+    version: StrictInt
 
 
 class PermissionChange(Input):
@@ -55,7 +65,7 @@ def install(app, board, principal, sid):
 
     @app.post('/api/browser/failure')
     def failure(body: Failure, request: Request, p=P):
-        return br.report_failure(board,p,sid(p,request,body.session_id),body.target_url,body.context,body.failure,body.evidence)
+        return br.report_failure(board,p,sid(p,request,body.session_id),body.target_url,body.context,body.failure,body.evidence,body.attempt_id)
 
     @app.post('/api/browser/reconnect')
     def reconnect(body: Reconnect, request: Request, p=P):
@@ -64,6 +74,10 @@ def install(app, board, principal, sid):
     @app.post('/api/browser/permission-change')
     def permission_change(body: PermissionChange, request: Request, p=P):
         return br.record_permission_change(board,p,sid(p,request,body.session_id),body.project,body.target_url,body.evidence,body.expected_epoch)
+
+    @app.post('/api/browser/sign-in-restored')
+    def sign_in_restored(body: SignInRestored, request: Request, p=P):
+        return br.restore_sign_in(board, p, sid(p, request, None), **body.model_dump())
 
     @app.get('/api/browser/gates')
     def gates(p=P):

@@ -65,12 +65,13 @@ def _save(board, p, session_id, row, state, reason, evidence, assigned_agent, as
         state=excluded.state,assigned_agent=excluded.assigned_agent,assigned_session=excluded.assigned_session,
         reason=excluded.reason,evidence_post_ids=excluded.evidence_post_ids,version=excluded.version,updated_at=excluded.updated_at,disposition=excluded.disposition''',
         (row['post_id'],row['recipient'],state,assigned_agent,assigned_session,reason,json.dumps(evidence),version,now,disposition))
-    board.conn.execute('''INSERT INTO request_events
+    event = board.conn.execute('''INSERT INTO request_events
         (post_id,recipient,actor,session_id,state,assigned_agent,assigned_session,reason,evidence_post_ids,version,created_at,disposition)
         VALUES (?,?,?,?,?,?,?,?,?,?,?,?)''',
         (row['post_id'],row['recipient'],p.name,session_id,state,assigned_agent,assigned_session,reason,json.dumps(evidence),version,now,disposition))
     seq = board.conn.execute('SELECT COALESCE(MAX(seq),0)+1 FROM posts').fetchone()[0]
     board.conn.execute('UPDATE posts SET seq=?,revised_at=? WHERE id=?',(seq,now,row['post_id']))
+    return event.lastrowid
 
 
 def _recover_blocked(board, p, session_id, post, row, state, evidence, expected_version, managed):
@@ -115,8 +116,8 @@ def _recover_blocked(board, p, session_id, post, row, state, evidence, expected_
 
 
 def progress(board, p, session_id, post_id, recipient, state, reason='', evidence_post_ids=None, expected_version=None,
-             completion=None, recover_blocked=False, _in_transaction=False, terminal_disposition=None):
-    from . import workstreams
+             completion=None, recover_blocked=False, _in_transaction=False, terminal_disposition=None, checkpoint=None):
+    from . import workstreams, request_status
     if terminal_disposition not in (None, 'completed', 'superseded') or (terminal_disposition is not None and state != 'finished'):
         raise Invalid('terminal disposition requires finished and completed or superseded')
     if expected_version is not None and (type(expected_version) is not int or expected_version < 0):
@@ -179,7 +180,16 @@ def progress(board, p, session_id, post_id, recipient, state, reason='', evidenc
             item = board.get_post(p,pid)
             if pid == post_id or item['thread_id'] != post['thread_id'] or item['sealed']:
                 raise Invalid('evidence must be another unsealed post in the same thread')
-        if row['state']==state and row['reason']==reason and row['evidence_post_ids']==evidence and row.get('disposition') == terminal_disposition:
+        same_checkpoint = True
+        if checkpoint is not None:
+            request_status.validate(p, row, state, expected_version, evidence, checkpoint)
+            if expected_version != row['version']:
+                raise Conflict('request changed; reread before checkpointing')
+            previous = row.get('checkpoint', {})
+            same_checkpoint = (previous.get('version') == row['version']
+                               and all(previous[k] == v for k, v in checkpoint.items()))
+        if (same_checkpoint and row['state'] == state and row['reason'] == reason
+                and row['evidence_post_ids'] == evidence and row.get('disposition') == terminal_disposition):
             if managed is not None:
                 if p.name != row['assigned_agent'] or session_id != row['assigned_session']:
                     raise Forbidden('only the assigned continuation session may report progress')
@@ -198,7 +208,9 @@ def progress(board, p, session_id, post_id, recipient, state, reason='', evidenc
         owner = row['assigned_session']
         if p.name == row['assigned_agent'] and not recover_blocked:
             owner = session_id
-        _save(board,p,session_id,row,state,reason,evidence,row['assigned_agent'],owner,terminal_disposition)
+        event_id = _save(board,p,session_id,row,state,reason,evidence,row['assigned_agent'],owner,terminal_disposition)
+        if checkpoint is not None:
+            request_status.record(board, event_id, p.name, checkpoint)
         workstreams.after_save(board,p,session_id,row,state)
         if terminal_disposition == 'superseded':
             from . import recovery
@@ -218,9 +230,16 @@ def history(board,p,post_id,recipient):
     post = board.get_post(p,post_id)
     if not any(r['recipient']==recipient for r in post['requests']):
         raise Invalid('unknown original request recipient')
+    from . import request_status
     result=[]
-    for r in board.conn.execute('SELECT * FROM request_events WHERE post_id=? AND recipient=? ORDER BY version',(post_id,recipient)):
+    for r in board.conn.execute('''SELECT e.*,b.value AS note FROM request_events e
+                                   LEFT JOIN board_state b ON b.key=? || e.id
+                                   WHERE e.post_id=? AND e.recipient=? ORDER BY e.version''',
+                                (request_status.PREFIX,post_id,recipient)):
         item=dict(r)
+        note = item.pop('note')
+        if note is not None:
+            item['checkpoint'] = json.loads(note)
         item['evidence_post_ids']=json.loads(item['evidence_post_ids'])
         item['created_at']=iso(item['created_at'])
         result.append(item)
