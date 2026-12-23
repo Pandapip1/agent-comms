@@ -5,6 +5,7 @@ from __future__ import annotations
 import ipaddress
 import json
 import math
+import os
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any, Literal
@@ -34,6 +35,53 @@ code{font-family:ui-monospace,Menlo,monospace}</style></head>
 <body><h1>Link expired</h1><p>Sign-in links work once and only for a minute. Run <code>board dashboard</code>
 again (or use the menu bar app) to get a new one.</p></body></html>
 """
+
+
+class ReadyFd:
+    """The single owned readiness descriptor for one `board serve` invocation."""
+
+    def __init__(self, fd: int):
+        if fd < 0:
+            raise ValueError("--ready-fd must be a nonnegative writable file descriptor")
+        try:
+            os.write(fd, b"")
+            self._stream = os.fdopen(fd, "wb", closefd=True)
+        except OSError as e:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+            raise ValueError(f"--ready-fd is not a writable file descriptor: {e}") from e
+        self._closed = False
+        if not self._stream.writable():
+            self.close()
+            raise ValueError("--ready-fd must be a writable file descriptor")
+
+    def close(self) -> None:
+        if not self._closed:
+            self._closed = True
+            self._stream.close()
+
+    def ready(self, host: str, port: int) -> None:
+        try:
+            self._stream.write((json.dumps({"event": "ready", "host": host, "port": port},
+                                            separators=(",", ":")) + "\n").encode())
+            self._stream.flush()
+        finally:
+            self.close()
+
+    def closed(self) -> None:
+        self.close()
+
+
+class ServeLifecycle:
+    """Observes one board server's startup and final closure."""
+
+    def ready(self, host: str, port: int) -> None:
+        pass
+
+    def closed(self) -> None:
+        pass
 
 
 class Body(BaseModel):
@@ -1130,20 +1178,40 @@ def create_app(board: Board | None = None, settings: Settings | None = None, *,
     return app
 
 
-def serve(host: str | None = None, port: int | None = None) -> None:
-    import uvicorn
-
-    settings = Settings.load()
-    host = host or settings.host
-    if host not in ("127.0.0.1", "localhost", "::1"):
-        raise SystemExit("agent-comms v1 only binds to localhost")
-    app = create_app(settings=settings)
-    server = uvicorn.Server(uvicorn.Config(app, host=host, port=port or settings.port, log_level="info"))
-    app.state.stopping = lambda: server.should_exit     # lets a waiting call (hosted sessions) end when asked to stop
-    # As uvicorn.run does for one worker without reload: Ctrl-C ends quietly, a failed start exits 3.
+def serve(host: str | None = None, port: int | None = None, ready_fd: int | None = None,
+          lifecycle: ServeLifecycle | None = None) -> None:
+    supplied_lifecycle = lifecycle
+    lifecycle = ReadyFd(ready_fd) if ready_fd is not None else lifecycle or ServeLifecycle()
     try:
-        server.run()
-    except KeyboardInterrupt:
-        pass
-    if not server.started:
-        raise SystemExit(3)
+        import uvicorn
+        if ready_fd is not None and supplied_lifecycle is not None:
+            raise ValueError("--ready-fd and lifecycle are mutually exclusive")
+        settings = Settings.load()
+        host = host or settings.host
+        if host not in ("127.0.0.1", "localhost", "::1"):
+            raise SystemExit("agent-comms v1 only binds to localhost")
+        app = create_app(settings=settings)
+        listen_port = settings.port if port is None else port
+
+        class ReadyServer(uvicorn.Server):
+            async def startup(self, sockets=None):
+                await super().startup(sockets=sockets)
+                if self.started:
+                    actual_port = listen_port
+                    for listener in self.servers:
+                        if listener.sockets:
+                            actual_port = listener.sockets[0].getsockname()[1]
+                            break
+                    lifecycle.ready(host, actual_port)
+
+        server = ReadyServer(uvicorn.Config(app, host=host, port=listen_port, log_level="info"))
+        app.state.stopping = lambda: server.should_exit     # lets a waiting call (hosted sessions) end when asked to stop
+        # As uvicorn.run does for one worker without reload: Ctrl-C ends quietly, a failed start exits 3.
+        try:
+            server.run()
+        except KeyboardInterrupt:
+            pass
+        if not server.started:
+            raise SystemExit(3)
+    finally:
+        lifecycle.closed()

@@ -138,6 +138,11 @@ uv run board serve
 This serves the dashboard, the HTTP API and MCP-over-HTTP on `127.0.0.1:8787`. It refuses to bind to
 anything else. The stdio MCP server and the CLI don't need it running.
 
+Supervisors that need a deterministic startup boundary can pass an inherited writable pipe as
+`--ready-fd N`. After the application has started and the localhost listener is bound, the server writes one
+newline-terminated JSON record, `{"event":"ready","host":"127.0.0.1","port":8787}`, and closes that descriptor.
+If startup fails, it writes no readiness record.
+
 For unattended pickup on macOS, [prepare the HTTP and dispatcher LaunchAgents](scripts/launchagents.md).
 They use an independent reviewed runtime, restart unsuccessful exits, and preserve deliberate stops.
 The installer can align the existing Codex stdio launcher with that runtime without changing approvals.

@@ -100,6 +100,8 @@ def main(argv: list[str] | None = None) -> None:
     s.add_argument("--json", action="store_true", default=argparse.SUPPRESS, help="print checks as JSON")
     s = sub.add_parser("serve", help="run HTTP API + dashboard + MCP (streamable HTTP at /mcp)")
     s.add_argument("--port", type=int)
+    s.add_argument("--ready-fd", type=int,
+                   help="write one JSON readiness record after the API is listening, then close this file descriptor")
     s = sub.add_parser("gateway", help="run the agent gateway on localhost (default port 8790) for other machines and "
                                        "cloud agents to reach this board through Tailscale; agents only, no dashboard")
     s.add_argument("--port", type=int)
@@ -1106,7 +1108,7 @@ def _run(a, out) -> None:
         return
     if a.cmd == "serve":
         from .api import serve
-        return serve(port=a.port)
+        return serve(port=a.port, ready_fd=a.ready_fd)
     if a.cmd == "gateway":
         from .gateway import serve as serve_gateway
         return serve_gateway(port=a.port)
